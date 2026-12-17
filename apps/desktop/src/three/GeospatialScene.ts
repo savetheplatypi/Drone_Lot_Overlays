@@ -9,7 +9,7 @@ import type {
 import { KmlLotLayer } from './KmlLotLayer';
 import { AnimatedLabelLayer } from './AnimatedLabelLayer';
 import { TopoContourLayer, type TopoContourLine } from './TopoContourLayer';
-import { TerrainMeshLayer, type TerrainHeightGrid } from './TerrainMeshLayer';
+import { TerrainMeshLayer, sampleTerrainGridZ, type TerrainHeightGrid } from './TerrainMeshLayer';
 
 /**
  * Unified 3D Geospatial Scene in Three.js.
@@ -180,6 +180,30 @@ export class GeospatialScene {
       y: -ndc.y * 0.5 + 0.5,
       visible,
     };
+  }
+
+  /**
+   * Raycast from normalized device coordinates [-1..1, -1..1] onto the 3D DEM terrain surface,
+   * returning exact local ENU ground coordinates `[e, n, zGround]` (for Clamp-to-Ground label dragging!).
+   */
+  public raycastGroundEnu(ndcX: number, ndcY: number): [number, number, number] | null {
+    const mesh = this.terrainLayer.getMesh();
+    const grid = this.terrainLayer.currentGrid;
+    if (!mesh || !grid) return null;
+
+    this.camera.updateMatrixWorld(true);
+    this.worldGroup.updateMatrixWorld(true);
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    const hits = raycaster.intersectObject(mesh, false);
+    if (!hits.length) return null;
+
+    const invWorld = this.worldGroup.matrixWorld.clone().invert();
+    const localPt = hits[0].point.clone().applyMatrix4(invWorld);
+    // Mesh sits -2.5m below the exact DEM surface; resample exact bilinear ground Z at (E, N)
+    const groundZ = sampleTerrainGridZ(grid, localPt.x, localPt.y, localPt.z + 2.5);
+    return [localPt.x, localPt.y, groundZ];
   }
 
   public dispose(): void {

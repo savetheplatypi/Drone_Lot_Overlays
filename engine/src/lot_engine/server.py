@@ -271,7 +271,7 @@ def api_parse_kml(req: KmlParseRequest) -> Dict[str, Any]:
 
     points_out = []
     for pt in doc.points:
-        alt = dem.sample_elevations([(pt.lat, pt.lon)], refine_us_anchor=False)[0]
+        alt = dem.sample_elevations([(pt.lat, pt.lon)], datum_bias_m=datum_bias)[0]
         enu = wgs84_to_enu(pt.lat, pt.lon, alt, origin)
         points_out.append(
             {

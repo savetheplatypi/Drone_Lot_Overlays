@@ -112,6 +112,8 @@ export const VideoViewport: React.FC = () => {
   const lotDragRef = useRef<{
     target: 'lot' | 'label';
     labelId?: string;
+    clampToGround?: boolean;
+    startHoverZ?: number;
     startX: number;
     startY: number;
     startOffset: [number, number, number];
@@ -496,6 +498,8 @@ export const VideoViewport: React.FC = () => {
       lotDragRef.current = {
         target: 'label',
         labelId: selectedLabel.id,
+        clampToGround: selectedLabel.clampToGround !== false,
+        startHoverZ: selectedLabel.offsetEnu[2],
         startX: e.clientX,
         startY: e.clientY,
         startOffset: [...selectedLabel.offsetEnu],
@@ -551,7 +555,7 @@ export const VideoViewport: React.FC = () => {
 
     if (drag.target === 'label' && drag.labelId) {
       if (e.shiftKey) {
-        const nextScale = Math.max(0.3, Math.min(3.5, drag.startScale * (1 + dx * 0.004)));
+        const nextScale = Math.max(0.3, Math.min(8.0, drag.startScale * (1 + dx * 0.004)));
         updateLabel(drag.labelId, { scale: nextScale });
         return;
       }
@@ -560,6 +564,31 @@ export const VideoViewport: React.FC = () => {
         updateLabel(drag.labelId, { rotationDeg: Math.round(nextYaw) });
         return;
       }
+      if (e.ctrlKey || e.metaKey) {
+        // Ctrl+Drag raises/lowers label hover height (Z) straight up/down above the ground
+        const nextZ = (drag.startHoverZ ?? drag.startOffset[2]) + -dy * drag.metersPerPxY;
+        updateLabel(drag.labelId, {
+          offsetEnu: [drag.startOffset[0], drag.startOffset[1], nextZ],
+        });
+        return;
+      }
+
+      // Clamp to Ground (default): raycast mouse straight onto the 3D DEM hillside surface so
+      // dragging a label from Lot 91 -> Lot 92 -> Lot 903 follows the exact mountain elevation!
+      if (drag.clampToGround && stageRef.current && sceneRef.current) {
+        const rect = stageRef.current.getBoundingClientRect();
+        const ndcX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+        const ndcY = -(((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 - 1);
+        const groundHit = sceneRef.current.raycastGroundEnu(ndcX, ndcY);
+        if (groundHit) {
+          updateLabel(drag.labelId, {
+            anchorEnu: groundHit,
+            offsetEnu: [0, 0, drag.startHoverZ ?? 5],
+          });
+          return;
+        }
+      }
+
       const moveRight = dx * drag.metersPerPxX;
       const moveUp = -dy * drag.metersPerPxY;
       const deltaWorld = new THREE.Vector3()

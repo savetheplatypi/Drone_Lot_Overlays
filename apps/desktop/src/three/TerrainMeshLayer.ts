@@ -115,6 +115,10 @@ export class TerrainMeshLayer {
     this.group.add(this.mesh);
   }
 
+  public getMesh(): THREE.Mesh | null {
+    return this.mesh;
+  }
+
   private clearMesh(): void {
     if (this.mesh) {
       this.mesh.geometry.dispose();

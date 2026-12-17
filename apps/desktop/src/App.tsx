@@ -261,8 +261,10 @@ export const App: React.FC = () => {
           transitionFrames: 24,
         },
       }));
-      setKmlData(kmlPath, parsed.originWgs84, lots);
-      setStatusBanner(`Loaded ${lots.length} lot(s) draped onto 3D terrain elevation.`);
+      setKmlData(kmlPath, parsed.originWgs84, lots, parsed.points ?? []);
+      setStatusBanner(
+        `Loaded ${lots.length} lot(s)${parsed.points?.length ? ` & ${parsed.points.length} KML text placemark(s)` : ''} draped onto 3D terrain elevation.`
+      );
 
       // If a DJI video is already loaded (and not visually SfM-tracked yet), snap instant telemetry preview!
       const st = useProjectStore.getState().project;
@@ -424,6 +426,19 @@ export const App: React.FC = () => {
           setProxyLoading(false);
         })
         .catch(() => setProxyLoading(false));
+    }
+    if (loaded.kmlSourcePath && (!loaded.kmlPoints || loaded.kmlPoints.length === 0)) {
+      parseKmlFile(
+        loaded.kmlSourcePath,
+        loaded.mapSettings?.demProvider ?? 'usgs_3dep_and_terrarium',
+        loaded.mapSettings?.mapboxToken
+      )
+        .then((parsed) => {
+          if (parsed.points?.length) {
+            useProjectStore.getState().setKmlPoints(parsed.points);
+          }
+        })
+        .catch(() => {});
     }
     setStatusBanner(`Opened project ${file}`);
   };

@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import * as THREE from 'three';
-import { Compass, Copy, Plus, Trash2, Type, Upload } from 'lucide-react';
+import { ChevronDown, ChevronRight, Compass, Copy, MapPin, Plus, Trash2, Type, Upload } from 'lucide-react';
 import type {
   AnimatedLabel,
+  KmlPointFeature,
   LabelAnimationPreset,
   LabelMode,
 } from '@shared/schema/project.schema';
@@ -59,6 +60,57 @@ export const LabelInspector: React.FC = () => {
   const selectedLot = project.lots.find((l) => l.id === selectedLotId) ?? project.lots[0] ?? null;
   const selectedLabel =
     project.labels.find((lb) => lb.id === selectedLabelId) ?? project.labels[0] ?? null;
+  const kmlPoints = project.kmlPoints ?? [];
+  const [showKmlPoints, setShowKmlPoints] = useState(true);
+
+  const createLabelFromKmlPoint = (pt: KmlPointFeature) => {
+    const facingYaw = computeCameraFacingYawDeg(project.cameraTrack?.frames, currentFrame);
+    // Distant mountain landmarks (e.g. Lone Peak 4km away) need larger world scale to stay readable
+    const distFromOrigin = Math.hypot(pt.enu[0], pt.enu[1]);
+    const smartScale =
+      distFromOrigin > 800
+        ? Math.min(8.0, Math.max(1.5, Number((distFromOrigin / 320).toFixed(1))))
+        : 1.0;
+
+    // Match parent lot if placemark sits closest to a specific lot
+    let nearestLotId: string | null = null;
+    let bestDist = 180;
+    for (const lot of project.lots) {
+      const d = Math.hypot(pt.enu[0] - lot.centroidEnu[0], pt.enu[1] - lot.centroidEnu[1]);
+      if (d < bestDist) {
+        bestDist = d;
+        nearestLotId = lot.id;
+      }
+    }
+
+    const newLabel: AnimatedLabel = {
+      id: `lbl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      lotId: nearestLotId,
+      text: pt.name,
+      mode: 'callout_underline',
+      anchorEnu: [...pt.enu] as [number, number, number],
+      offsetEnu: [0, 0, distFromOrigin > 800 ? 35 : 6],
+      clampToGround: true,
+      rotationDeg: facingYaw,
+      pitchDeg: 65,
+      rollDeg: 0,
+      scale: smartScale,
+      fontFamily: 'Georgia',
+      fontWeight: 500,
+      fontItalic: false,
+      fontSize: 42,
+      fontColor: '#FFFFFF',
+      accentColor: '#0B2E22',
+      dotColor: '#FFFFFF',
+      animation: {
+        inFrame: trimStartFrame,
+        outFrame: trimEndFrame,
+        preset: 'underline_reveal',
+        transitionFrames: Math.max(24, Math.round(project.sourceVideo?.fps ?? 30)),
+      },
+    };
+    addLabel(newLabel);
+  };
 
   const createLabel = (mode: LabelMode) => {
     const anchor: [number, number, number] = selectedLot
@@ -82,6 +134,7 @@ export const LabelInspector: React.FC = () => {
       mode,
       anchorEnu: anchor,
       offsetEnu: [0, 0, mode === 'callout_underline' ? 6 : 5],
+      clampToGround: true,
       rotationDeg: facingYaw,
       pitchDeg: mode === 'callout_underline' ? 65 : 45,
       rollDeg: 0,
@@ -139,6 +192,64 @@ export const LabelInspector: React.FC = () => {
           3D Ground Text
         </button>
       </div>
+
+      {/* Imported KML Text Placemarks (Exact GPS/DEM 3D Positions) */}
+      {kmlPoints.length > 0 && (
+        <div className="rounded bg-surface/60 border border-border/80 overflow-hidden">
+          <div className="flex items-center justify-between px-2.5 py-1.5">
+            <button
+              onClick={() => setShowKmlPoints((v) => !v)}
+              className="flex items-center gap-1 text-[11px] font-semibold text-emerald-300 hover:text-emerald-200"
+            >
+              {showKmlPoints ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+              <MapPin className="w-3 h-3" />
+              KML Placemarks ({kmlPoints.length})
+            </button>
+            <button
+              onClick={() => {
+                const nearby = kmlPoints.filter((pt) => Math.hypot(pt.enu[0], pt.enu[1]) < 650);
+                (nearby.length > 0 ? nearby : kmlPoints.slice(0, 3)).forEach((pt) =>
+                  createLabelFromKmlPoint(pt)
+                );
+              }}
+              title="Add 3D labels for all nearby KML placemarks at their exact GPS locations"
+              className="px-1.5 py-0.5 rounded bg-emerald-600/25 border border-emerald-500/40 hover:bg-emerald-600/40 text-[10px] font-medium text-emerald-200"
+            >
+              + Add Nearby
+            </button>
+          </div>
+          {showKmlPoints && (
+            <div className="px-2 pb-2 max-h-36 overflow-y-auto space-y-1">
+              {kmlPoints.map((pt) => {
+                const distM = Math.round(Math.hypot(pt.enu[0], pt.enu[1]));
+                return (
+                  <div
+                    key={pt.id}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#141821] border border-border/60"
+                  >
+                    <div className="truncate">
+                      <span className="text-[11px] text-slate-200 font-medium">{pt.name}</span>
+                      <span className="text-[9px] text-slate-500 ml-1.5 font-mono">
+                        {distM > 999 ? `${(distM / 1000).toFixed(1)}km` : `${distM}m`}
+                      </span>
+                    </div>
+                    <button
+                      onClick={() => createLabelFromKmlPoint(pt)}
+                      className="px-1.5 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-[10px] text-slate-200 shrink-0"
+                    >
+                      + Add
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Labels List */}
       <div className="space-y-1">
@@ -375,12 +486,84 @@ export const LabelInspector: React.FC = () => {
             <input
               type="range"
               min={0.3}
-              max={3.0}
+              max={8.0}
               step={0.05}
               value={selectedLabel.scale}
               onChange={(e) => updateLabel(selectedLabel.id, { scale: parseFloat(e.target.value) })}
               className="w-full h-1.5"
             />
+          </div>
+
+          {/* Ground Clamping & 1-Click Snap to Lot / KML Placemark */}
+          <div className="p-2 rounded bg-surface/60 border border-border/80 space-y-2">
+            <label className="flex items-center justify-between cursor-pointer text-slate-200">
+              <span className="text-[11px] font-medium">
+                Clamp to Ground (Drag hugs 3D hillside)
+              </span>
+              <input
+                type="checkbox"
+                checked={selectedLabel.clampToGround !== false}
+                onChange={(e) =>
+                  updateLabel(selectedLabel.id, { clampToGround: e.target.checked })
+                }
+                className="rounded"
+              />
+            </label>
+            <div className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                Snap Position To Lot or KML Point
+              </span>
+              <select
+                value=""
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) return;
+                  if (val.startsWith('lot:')) {
+                    const targetLot = project.lots.find((l) => l.id === val.slice(4));
+                    if (targetLot) {
+                      updateLabel(selectedLabel.id, {
+                        lotId: targetLot.id,
+                        anchorEnu: [...targetLot.centroidEnu] as [number, number, number],
+                        offsetEnu: [0, 0, selectedLabel.offsetEnu[2] || 6],
+                      });
+                    }
+                  } else if (val.startsWith('pt:')) {
+                    const targetPt = kmlPoints.find((p) => p.id === val.slice(3));
+                    if (targetPt) {
+                      updateLabel(selectedLabel.id, {
+                        anchorEnu: [...targetPt.enu] as [number, number, number],
+                        offsetEnu: [0, 0, selectedLabel.offsetEnu[2] || 6],
+                      });
+                    }
+                  }
+                }}
+                className="w-full bg-[#141821] border border-border rounded px-2 py-1 text-[11px] text-slate-200"
+              >
+                <option value="">Choose Lot or KML Placemark...</option>
+                {project.lots.length > 0 && (
+                  <optgroup label="Lots (Center)">
+                    {project.lots.map((l) => (
+                      <option key={l.id} value={`lot:${l.id}`}>
+                        {l.name} ({l.acreage.toFixed(2)} ac)
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {kmlPoints.length > 0 && (
+                  <optgroup label="KML Text Placemarks">
+                    {kmlPoints.map((pt) => (
+                      <option key={pt.id} value={`pt:${pt.id}`}>
+                        {pt.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
+            <div className="text-[10px] text-slate-400">
+              Drag in viewport to glide across terrain · <b>Ctrl+Drag</b> = Hover Height ·{' '}
+              <b>Shift+Drag</b> = Scale
+            </div>
           </div>
 
           {/* 3D Tilt Up From Ground (Default for ALL Labels — Always Level to Horizon!) */}

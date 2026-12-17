@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type {
   AnimatedLabel,
   CameraTrackData,
+  KmlPointFeature,
   LandmarkCorrespondence,
   LotFeature,
   LotProject,
@@ -109,7 +110,13 @@ export interface AppState {
   setSourceVideo: (meta: SourceVideoMeta, proxyPath?: string | null) => void;
   setProxyVideoPath: (proxyPath: string | null) => void;
   setProxyLoading: (loading: boolean) => void;
-  setKmlData: (kmlPath: string, origin: Wgs84Origin, lots: LotFeature[]) => void;
+  setKmlData: (
+    kmlPath: string,
+    origin: Wgs84Origin,
+    lots: LotFeature[],
+    points?: KmlPointFeature[]
+  ) => void;
+  setKmlPoints: (points: KmlPointFeature[]) => void;
   setCameraTrack: (track: CameraTrackData, jobId?: string | null, originOverride?: Wgs84Origin | null) => void;
   setCurrentFrame: (frame: number, isUserSeek?: boolean) => void;
   setIsPlaying: (playing: boolean) => void;
@@ -223,7 +230,7 @@ export const useProjectStore = create<AppState>((set) => ({
   setProxyVideoPath: (proxyPath) => set({ proxyVideoPath: proxyPath }),
   setProxyLoading: (loading) => set({ proxyLoading: loading }),
 
-  setKmlData: (kmlPath, origin, lots) =>
+  setKmlData: (kmlPath, origin, lots, points = []) =>
     set((s) => ({
       selectedLotId: lots[0]?.id ?? null,
       project: {
@@ -231,6 +238,14 @@ export const useProjectStore = create<AppState>((set) => ({
         kmlSourcePath: kmlPath,
         originWgs84: origin,
         lots,
+        kmlPoints: points,
+      },
+    })),
+  setKmlPoints: (points) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        kmlPoints: points,
       },
     })),
 

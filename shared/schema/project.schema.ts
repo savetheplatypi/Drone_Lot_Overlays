@@ -125,6 +125,15 @@ export interface LabelAnimation {
   transitionFrames: number;
 }
 
+export interface KmlPointFeature {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  altMeters: number;
+  enu: [number, number, number];
+}
+
 export interface AnimatedLabel {
   id: string;
   lotId?: string | null;
@@ -133,6 +142,8 @@ export interface AnimatedLabel {
   anchorEnu: [number, number, number];
   /** Screen/local offset in meters for fine label placement */
   offsetEnu: [number, number, number];
+  /** When true (default), dragging in viewport clamps label onto the 3D DEM ground surface */
+  clampToGround?: boolean;
   /** Spin rotation in degrees around the lot normal (or screen tilt for callout) */
   rotationDeg: number;
   /** Pitch stand-up tilt in degrees for ground_plane_3d (0° = flat on slope, 90° = upright billboard) */
@@ -170,6 +181,8 @@ export interface LotProject {
   cameraTrack: CameraTrackData | null;
   lots: LotFeature[];
   labels: AnimatedLabel[];
+  /** Imported KML/KMZ <Point> text placemarks with exact 3D DEM ground coordinates */
+  kmlPoints?: KmlPointFeature[];
   /** Unified top-to-bottom timeline stacking order mixing lots & labels ("lot:<id>" | "label:<id>") */
   timelineOrder?: string[];
   mapSettings: MapProviderSettings;
