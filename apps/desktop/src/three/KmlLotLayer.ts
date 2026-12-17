@@ -187,7 +187,10 @@ export class KmlLotLayer {
       const faces = THREE.ShapeUtils.triangulateShape(contour2d, []);
 
       const fillLift = 0.0;
-      const borderLift = 0.65;
+      // Exact 0.0m lift so every white border vertex is bit-for-bit identical (x, y, z) to the
+      // red fill perimeter — eliminates all fill overshoot & undershoot at every angle/distance!
+      // (Zero z-fighting because fillMesh has depthWrite: false and borderOccluderMesh sits -0.45m below.)
+      const borderLift = 0.0;
       const subLevels = useTerrainHoldout ? 2 : 0;
 
       const positions: number[] = [];
@@ -230,10 +233,9 @@ export class KmlLotLayer {
       fillMesh.renderOrder = 10 + lotIdx;
 
       // Pass 3 (post-fill border depth occluder, renderOrder = 30):
-      // Runs strictly AFTER all lot fills (10..29) and BEFORE borders (40+), sitting -0.25m below
-      // the fill surface (0.90m below foreground borders). Keeps all foreground borders 100% solid
-      // while IMMEDIATELY clipping any far-backside property line the instant it tucks behind a
-      // convex mountain ridge crest (eliminating stray white spikes cutting inside the red fill!).
+      // Runs strictly AFTER all lot fills (10..29) and BEFORE borders (40+), sitting -0.45m below
+      // the fill/border surface so foreground borders are never clipped even on steep cliffs,
+      // while far-backside property lines tuck cleanly behind mountain ridge crests!
       let borderOccluderMat: THREE.MeshBasicMaterial | null = null;
       let borderOccluderMesh: THREE.Mesh | null = null;
       if (useTerrainHoldout) {
@@ -245,11 +247,11 @@ export class KmlLotLayer {
           opacity: 1,
           side: THREE.DoubleSide,
           polygonOffset: true,
-          polygonOffsetFactor: 2,
-          polygonOffsetUnits: 2,
+          polygonOffsetFactor: 3,
+          polygonOffsetUnits: 3,
         });
         borderOccluderMesh = new THREE.Mesh(fillGeom, borderOccluderMat);
-        borderOccluderMesh.position.set(0, 0, -0.25);
+        borderOccluderMesh.position.set(0, 0, -0.45);
         borderOccluderMesh.renderOrder = 30;
       }
 
