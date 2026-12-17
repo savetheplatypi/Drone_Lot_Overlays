@@ -134,8 +134,6 @@ export class KmlLotLayer {
   private lotMeshes = new Map<
     string,
     {
-      depthMesh: THREE.Mesh | null;
-      depthMat: THREE.MeshBasicMaterial | null;
       fillMesh: THREE.Mesh;
       fillMat: THREE.MeshBasicMaterial;
       borderLine: Line2;
@@ -146,7 +144,6 @@ export class KmlLotLayer {
 
   public dispose(): void {
     for (const entry of this.lotMeshes.values()) {
-      entry.depthMat?.dispose();
       entry.fillMesh.geometry.dispose();
       entry.fillMat.dispose();
       entry.borderLine.geometry.dispose();
@@ -164,7 +161,8 @@ export class KmlLotLayer {
   ): void {
     this.dispose();
 
-    for (const lot of lots) {
+    for (let lotIdx = 0; lotIdx < lots.length; lotIdx++) {
+      const lot = lots[lotIdx];
       if (!lot.drapedVerticesEnu || lot.drapedVerticesEnu.length < 3) continue;
 
       const rawPts = lot.drapedVerticesEnu;
@@ -186,7 +184,7 @@ export class KmlLotLayer {
       const faces = THREE.ShapeUtils.triangulateShape(contour2d, []);
 
       const fillLift = 0.0;
-      const borderLift = 0.45;
+      const borderLift = 0.65;
       const subLevels = useTerrainHoldout ? 2 : 0;
 
       const positions: number[] = [];
@@ -206,22 +204,6 @@ export class KmlLotLayer {
       fillGeom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
       fillGeom.computeVertexNormals();
 
-      // Pass 1 (opaque depth pre-pass): writes the exact nearest visible lot surface into the Z-buffer
-      // so closer lots ALWAYS win over far-side ridge lots (even with different colors) and curved
-      // grazing triangles never double-blend behind closer triangles.
-      let depthMat: THREE.MeshBasicMaterial | null = null;
-      let depthMesh: THREE.Mesh | null = null;
-      if (useTerrainHoldout) {
-        depthMat = new THREE.MeshBasicMaterial({
-          colorWrite: false,
-          depthWrite: true,
-          depthTest: true,
-          side: THREE.DoubleSide,
-        });
-        depthMesh = new THREE.Mesh(fillGeom, depthMat);
-        depthMesh.renderOrder = 8;
-      }
-
       const fillMat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(lot.style.fillColor),
         transparent: true,
@@ -229,9 +211,9 @@ export class KmlLotLayer {
         side: THREE.DoubleSide,
         depthWrite: false,
         depthTest: useTerrainHoldout,
-        depthFunc: THREE.LessEqualDepth,
         // WebGL stencil deduplication: guarantees every screen pixel is tinted at most once
-        // at exact fillOpacity (eliminates darker red overlap stripes on steep/grazing slopes).
+        // at exact fillOpacity (eliminates darker red overlap stripes on steep/grazing slopes),
+        // while honoring the user's timeline stacking order (top lot draws first & claims stencil!).
         stencilWrite: true,
         stencilRef: 1,
         stencilFunc: THREE.NotEqualStencilFunc,
@@ -241,9 +223,11 @@ export class KmlLotLayer {
       });
 
       const fillMesh = new THREE.Mesh(fillGeom, fillMat);
-      fillMesh.renderOrder = 10;
+      // Top lot in timeline (index 0) renders FIRST and claims stencil=1 so it always wins on top
+      fillMesh.renderOrder = 10 + lotIdx;
 
       // Closed 3D border subdivided identically to the fill mesh so it hugs every curved ridge crest
+      // Tested ONLY against the -3.5m TerrainMeshLayer occluder (never clipped by its own fill!)
       const borderCoords: number[] = [pts[0][0], pts[0][1], pts[0][2] + borderLift];
       for (let i = 0; i < pts.length; i++) {
         const nextPt = pts[(i + 1) % pts.length];
@@ -277,18 +261,16 @@ export class KmlLotLayer {
 
       const borderLine = new Line2(lineGeom, borderMat);
       borderLine.computeLineDistances();
-      borderLine.renderOrder = 20;
+      // Top lot in timeline (index 0) renders LAST among borders so its stroke paints on top
+      borderLine.renderOrder = 40 + (lots.length - 1 - lotIdx);
 
       const wrapper = new THREE.Group();
       wrapper.name = lot.id;
-      if (depthMesh) wrapper.add(depthMesh);
       wrapper.add(fillMesh);
       wrapper.add(borderLine);
       this.group.add(wrapper);
 
       this.lotMeshes.set(lot.id, {
-        depthMesh,
-        depthMat,
         fillMesh,
         fillMat,
         borderLine,
@@ -304,9 +286,13 @@ export class KmlLotLayer {
     viewportWidth: number,
     viewportHeight: number
   ): void {
-    for (const lot of lots) {
+    for (let lotIdx = 0; lotIdx < lots.length; lotIdx++) {
+      const lot = lots[lotIdx];
       const entry = this.lotMeshes.get(lot.id);
       if (!entry) continue;
+
+      entry.fillMesh.renderOrder = 10 + lotIdx;
+      entry.borderLine.renderOrder = 40 + (lots.length - 1 - lotIdx);
 
       const anim = lot.animation;
       const factor = lot.visible
@@ -322,9 +308,6 @@ export class KmlLotLayer {
       const visible = lot.visible && factor > 0.001;
       entry.fillMesh.visible = visible;
       entry.borderLine.visible = visible;
-      if (entry.depthMesh) {
-        entry.depthMesh.visible = false;
-      }
 
       if (!visible) continue;
 
@@ -344,10 +327,6 @@ export class KmlLotLayer {
         entry.fillMat.opacity = lot.style.fillOpacity * factor;
         entry.borderMat.opacity = lot.style.strokeOpacity * factor;
         entry.borderLine.geometry.instanceCount = entry.totalBorderSegments;
-      }
-
-      if (entry.depthMesh) {
-        entry.depthMesh.visible = entry.fillMat.opacity > 0.005;
       }
     }
   }

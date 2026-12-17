@@ -88,6 +88,7 @@ export interface AppState {
   updateLot: (id: string, patch: Partial<LotFeature>) => void;
   updateLotStyle: (id: string, patch: Partial<LotFeature['style']>) => void;
   updateLotAnimation: (id: string, patch: Partial<LotFeature['animation']>) => void;
+  moveLotOrder: (id: string, direction: 'up' | 'down') => void;
 
   // Labels
   selectLabel: (id: string | null) => void;
@@ -95,6 +96,7 @@ export interface AppState {
   updateLabel: (id: string, patch: Partial<AnimatedLabel>) => void;
   updateLabelAnimation: (id: string, patch: Partial<AnimatedLabel['animation']>) => void;
   removeLabel: (id: string) => void;
+  moveLabelOrder: (id: string, direction: 'up' | 'down') => void;
 
   // Alignment & Nudge
   setPendingLandmark: (pt: PendingLandmarkPick | null) => void;
@@ -242,6 +244,26 @@ export const useProjectStore = create<AppState>((set) => ({
         ),
       },
     })),
+  moveLotOrder: (id, direction) =>
+    set((s) => {
+      const idx = s.project.lots.findIndex((l) => l.id === id);
+      if (idx < 0) return s;
+      // Find nearest sibling in requested direction (skip hidden lots if moving visible ones)
+      const step = direction === 'up' ? -1 : 1;
+      let target = idx + step;
+      while (target >= 0 && target < s.project.lots.length && !s.project.lots[target].visible) {
+        target += step;
+      }
+      if (target < 0 || target >= s.project.lots.length) return s;
+      const nextLots = [...s.project.lots];
+      const [moved] = nextLots.splice(idx, 1);
+      nextLots.splice(target, 0, moved);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: { ...s.project, lots: nextLots },
+      };
+    }),
 
   selectLabel: (id) => set({ selectedLabelId: id }),
   addLabel: (label) =>
@@ -280,6 +302,21 @@ export const useProjectStore = create<AppState>((set) => ({
         labels: s.project.labels.filter((lb) => lb.id !== id),
       },
     })),
+  moveLabelOrder: (id, direction) =>
+    set((s) => {
+      const idx = s.project.labels.findIndex((lb) => lb.id === id);
+      if (idx < 0) return s;
+      const target = direction === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= s.project.labels.length) return s;
+      const nextLabels = [...s.project.labels];
+      const [moved] = nextLabels.splice(idx, 1);
+      nextLabels.splice(target, 0, moved);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: { ...s.project, labels: nextLabels },
+      };
+    }),
 
   setPendingLandmark: (pt) => set({ pendingLandmark: pt }),
   addLandmark: (lm) =>

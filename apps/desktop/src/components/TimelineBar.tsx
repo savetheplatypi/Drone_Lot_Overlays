@@ -1,5 +1,13 @@
 import React, { useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Pause, Play, Scissors } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Pause,
+  Play,
+  Scissors,
+} from 'lucide-react';
 import { useProjectStore } from '../store/projectStore';
 
 function formatTimecode(frame: number, fps: number): string {
@@ -50,11 +58,30 @@ export const TimelineBar: React.FC = () => {
     setInspectorTab,
     updateLotAnimation,
     updateLabelAnimation,
+    moveLotOrder,
+    moveLabelOrder,
     pushUndoSnapshot,
   } = useProjectStore();
 
   const tracksAreaRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragAction | null>(null);
+  const [timelineHeight, setTimelineHeight] = useState(208);
+
+  const beginHeightResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = timelineHeight;
+    const onMove = (ev: PointerEvent) => {
+      const nextH = Math.max(144, Math.min(420, startH + (startY - ev.clientY)));
+      setTimelineHeight(nextH);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const video = project.sourceVideo;
   const maxFrame = video ? Math.max(1, video.frameCount - 1) : 300;
@@ -152,10 +179,18 @@ export const TimelineBar: React.FC = () => {
 
   return (
     <div
-      className="h-44 bg-[#12151c] border-t border-border flex flex-col select-none"
+      style={{ height: timelineHeight }}
+      className="bg-[#12151c] border-t border-border flex flex-col select-none shrink-0 relative"
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
     >
+      {/* Draggable Top Resizer Handle */}
+      <div
+        onPointerDown={beginHeightResize}
+        title="Drag up/down to resize Timeline height"
+        className="h-1.5 -mt-0.5 w-full cursor-row-resize hover:bg-red-500/50 active:bg-red-500/80 transition-colors shrink-0"
+      />
+
       {/* Transport & Work Range Controls */}
       <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/70 text-xs shrink-0">
         <div className="flex items-center gap-2">
@@ -217,13 +252,17 @@ export const TimelineBar: React.FC = () => {
         </div>
       </div>
 
-      {/* Interactive Ruler + Draggable Overlay Tracks */}
-      <div className="flex-1 px-4 py-2 flex flex-col gap-2 overflow-hidden">
-        <div ref={tracksAreaRef} className="relative flex-1 flex flex-col gap-1.5">
-          {/* Custom NLE Playbar & Visual Work Range Ruler */}
+      {/* Interactive Ruler + Scrollable Reorderable Overlay Tracks */}
+      <div className="flex-1 min-h-0 px-3 py-2 flex flex-col gap-1.5 overflow-hidden">
+        {/* Top Row: Stacking Label + Interactive Playbar & Work Range Ruler */}
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="w-11 shrink-0 text-[9px] uppercase tracking-wider text-slate-500 font-semibold text-center">
+            Order
+          </div>
           <div
+            ref={tracksAreaRef}
             onPointerDown={(e) => beginDrag(e, { kind: 'playhead' })}
-            className="relative h-7 rounded bg-[#1a1f29] border border-slate-700/80 cursor-pointer overflow-visible shrink-0"
+            className="relative flex-1 h-7 rounded bg-[#1a1f29] border border-slate-700/80 cursor-pointer overflow-visible"
           >
             {/* Dimmed Out-Of-Work-Range Regions */}
             <div
@@ -278,17 +317,39 @@ export const TimelineBar: React.FC = () => {
               <div className="w-3 h-3 bg-red-500 border border-white rotate-45 shadow" />
             </div>
           </div>
+        </div>
 
-          {/* Interactive Red (Lot) & Blue (Label) Clip Bars */}
-          <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-            {visibleLots.map((lot) => {
-              const leftPct = toPct(lot.animation.inFrame);
-              const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
-              const isSelected = inspectorTab === 'lots' && selectedLotId === lot.id;
-              return (
+        {/* Scrollable Track Rows (Red = Lots, Blue = Labels) with Up/Down Stacking Buttons */}
+        <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-1.5">
+          {visibleLots.map((lot, vIdx) => {
+            const leftPct = toPct(lot.animation.inFrame);
+            const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
+            const isSelected = inspectorTab === 'lots' && selectedLotId === lot.id;
+            return (
+              <div key={lot.id} className="flex items-center gap-2">
+                {/* Up / Down Stacking Controls */}
+                <div className="w-11 shrink-0 flex items-center justify-center gap-0.5">
+                  <button
+                    disabled={vIdx === 0}
+                    onClick={() => moveLotOrder(lot.id, 'up')}
+                    title="Move overlay up (draws on top)"
+                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
+                  >
+                    <ChevronUp className="w-3 h-3" />
+                  </button>
+                  <button
+                    disabled={vIdx === visibleLots.length - 1}
+                    onClick={() => moveLotOrder(lot.id, 'down')}
+                    title="Move overlay down (draws behind)"
+                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                </div>
+
+                {/* Track Lane */}
                 <div
-                  key={lot.id}
-                  className={`relative h-6 rounded overflow-hidden border transition ${
+                  className={`relative flex-1 h-6 rounded overflow-hidden border transition ${
                     isSelected
                       ? 'bg-[#212735] border-amber-400/70'
                       : 'bg-[#171b24] border-slate-800/80'
@@ -366,18 +427,46 @@ export const TimelineBar: React.FC = () => {
                       <div className="w-0.5 h-3 bg-black/50 rounded" />
                     </div>
                   </div>
-                </div>
-              );
-            })}
 
-            {project.labels.map((lb) => {
-              const leftPct = toPct(lb.animation.inFrame);
-              const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
-              const isSelected = selectedLabelId === lb.id;
-              return (
+                  {/* Per-Row Playhead Marker */}
+                  <div
+                    style={{ left: `${playheadPct}%` }}
+                    className="absolute inset-y-0 w-0.5 bg-red-500/85 pointer-events-none z-20"
+                  />
+                </div>
+              </div>
+            );
+          })}
+
+          {project.labels.map((lb, lIdx) => {
+            const leftPct = toPct(lb.animation.inFrame);
+            const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
+            const isSelected = selectedLabelId === lb.id;
+            return (
+              <div key={lb.id} className="flex items-center gap-2">
+                {/* Up / Down Stacking Controls */}
+                <div className="w-11 shrink-0 flex items-center justify-center gap-0.5">
+                  <button
+                    disabled={lIdx === 0}
+                    onClick={() => moveLabelOrder(lb.id, 'up')}
+                    title="Move label up (draws on top)"
+                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
+                  >
+                    <ChevronUp className="w-3 h-3" />
+                  </button>
+                  <button
+                    disabled={lIdx === project.labels.length - 1}
+                    onClick={() => moveLabelOrder(lb.id, 'down')}
+                    title="Move label down (draws behind)"
+                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                </div>
+
+                {/* Track Lane */}
                 <div
-                  key={lb.id}
-                  className={`relative h-6 rounded overflow-hidden border transition ${
+                  className={`relative flex-1 h-6 rounded overflow-hidden border transition ${
                     isSelected
                       ? 'bg-[#212735] border-amber-400/70'
                       : 'bg-[#171b24] border-slate-800/80'
@@ -451,16 +540,16 @@ export const TimelineBar: React.FC = () => {
                       <div className="w-0.5 h-3 bg-black/50 rounded" />
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
 
-          {/* Full-Height Red Playhead Needle Slicing Through All Tracks */}
-          <div
-            style={{ left: `${playheadPct}%` }}
-            className="absolute top-1 bottom-0 w-0.5 bg-red-500/90 pointer-events-none z-20 shadow"
-          />
+                  {/* Per-Row Playhead Marker */}
+                  <div
+                    style={{ left: `${playheadPct}%` }}
+                    className="absolute inset-y-0 w-0.5 bg-red-500/85 pointer-events-none z-20"
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

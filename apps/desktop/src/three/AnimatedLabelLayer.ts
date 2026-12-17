@@ -90,11 +90,11 @@ export class AnimatedLabelLayer {
     return normal;
   }
 
-  public sync3dLabels(labels: AnimatedLabel[], lots: LotFeature[]): void {
+  public sync3dLabels(labels: AnimatedLabel[], _lots: LotFeature[]): void {
     this.dispose();
-    const lotMap = new Map(lots.map((l) => [l.id, l]));
 
-    for (const label of labels) {
+    for (let idx = 0; idx < labels.length; idx++) {
+      const label = labels[idx];
       if (label.mode !== 'ground_plane_3d') continue;
 
       const { tex, aspect } = this.buildGroundTextTexture(label);
@@ -112,8 +112,9 @@ export class AnimatedLabelLayer {
       });
 
       const mesh = new THREE.Mesh(geom, mat);
-      // High renderOrder guarantees 3D text ALWAYS renders brightly ON TOP of red fills & white borders
-      mesh.renderOrder = 100;
+      // High renderOrder guarantees 3D text ALWAYS renders brightly ON TOP of red fills & white borders;
+      // top label in timeline (index 0) gets the highest renderOrder so it draws on top!
+      mesh.renderOrder = 100 + (labels.length - 1 - idx);
 
       const pos = new THREE.Vector3(
         label.anchorEnu[0] + label.offsetEnu[0],
@@ -122,17 +123,23 @@ export class AnimatedLabelLayer {
       );
       mesh.position.copy(pos);
 
-      // Base alignment to lot slope, then apply local Spin (Z), Stand-Up Pitch Tilt (X), and Bank Roll (Y)
-      const normal = this.estimateLotPlaneNormal(label.lotId ? lotMap.get(label.lotId) : undefined);
-      const qSlope = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
-      const eulerLocal = new THREE.Euler(
-        THREE.MathUtils.degToRad(label.pitchDeg ?? 0),
-        THREE.MathUtils.degToRad(label.rollDeg ?? 0),
-        THREE.MathUtils.degToRad(label.rotationDeg),
-        'ZXY'
+      // Level-to-horizon 3D rotation in ENU (+Z Up):
+      // 1. qYaw:   Rotate around world +Z (vertical pole) to face the viewer horizontally (ALWAYS level!)
+      // 2. qPitch: Hinge straight UP from flat ground (0° flat -> 90° upright) around level baseline (+X)
+      // 3. qBank:  Optional subtle slope roll around text normal (local +Z, default 0° = dead level)
+      const qYaw = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 0, 1),
+        THREE.MathUtils.degToRad(label.rotationDeg)
       );
-      const qLocal = new THREE.Quaternion().setFromEuler(eulerLocal);
-      mesh.quaternion.copy(qSlope).multiply(qLocal);
+      const qPitch = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(1, 0, 0),
+        THREE.MathUtils.degToRad(label.pitchDeg ?? 0)
+      );
+      const qBank = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 0, 1),
+        THREE.MathUtils.degToRad(label.rollDeg ?? 0)
+      );
+      mesh.quaternion.copy(qYaw).multiply(qPitch).multiply(qBank);
 
       this.group3d.add(mesh);
       this.planeMeshes.set(label.id, { mesh, mat, tex });
@@ -140,9 +147,11 @@ export class AnimatedLabelLayer {
   }
 
   public update3dFrame(labels: AnimatedLabel[], frameIndex: number): void {
-    for (const label of labels) {
+    for (let idx = 0; idx < labels.length; idx++) {
+      const label = labels[idx];
       const entry = this.planeMeshes.get(label.id);
       if (!entry) continue;
+      entry.mesh.renderOrder = 100 + (labels.length - 1 - idx);
       const factor = computeAnimationFactor(
         frameIndex,
         label.animation.inFrame,
@@ -169,7 +178,9 @@ export class AnimatedLabelLayer {
   ): void {
     const dpiScale = canvasHeight / 1080;
 
-    for (const label of labels) {
+    // Draw bottom-to-top so label #1 at the top of the timeline always renders on top
+    for (let idx = labels.length - 1; idx >= 0; idx--) {
+      const label = labels[idx];
       if (label.mode !== 'callout_underline') continue;
 
       const anim = label.animation;

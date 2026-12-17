@@ -1,11 +1,42 @@
 import React from 'react';
-import { Plus, Trash2, Type, Upload } from 'lucide-react';
+import * as THREE from 'three';
+import { Compass, Plus, Trash2, Type, Upload } from 'lucide-react';
 import type {
   AnimatedLabel,
   LabelAnimationPreset,
   LabelMode,
 } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
+
+/**
+ * Compute the exact world-Z yaw angle (degrees) so a 3D Ground Text label faces
+ * the drone camera horizontally and stays 100% level as you tilt it up from the ground.
+ */
+function computeCameraFacingYawDeg(
+  frames: Array<{ frameIndex: number; quaternionEnu: [number, number, number, number] }> | undefined,
+  currentFrame: number
+): number {
+  if (!frames || frames.length === 0) return 0;
+  let best = frames[0];
+  let bestDiff = Math.abs(best.frameIndex - currentFrame);
+  for (let i = 1; i < frames.length; i++) {
+    const d = Math.abs(frames[i].frameIndex - currentFrame);
+    if (d < bestDiff) {
+      best = frames[i];
+      bestDiff = d;
+    }
+  }
+  const q = new THREE.Quaternion(
+    best.quaternionEnu[0],
+    best.quaternionEnu[1],
+    best.quaternionEnu[2],
+    best.quaternionEnu[3]
+  );
+  // Three.js camera looks down local -Z; transform to world ENU (+X East, +Y North, +Z Up)
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+  if (fwd.x * fwd.x + fwd.y * fwd.y < 1e-6) return 0;
+  return Math.round(THREE.MathUtils.radToDeg(Math.atan2(-fwd.x, fwd.y)));
+}
 
 export const LabelInspector: React.FC = () => {
   const {
@@ -41,15 +72,20 @@ export const LabelInspector: React.FC = () => {
           ? selectedLot.name
           : 'Homesite 901';
 
+    const facingYaw =
+      mode === 'ground_plane_3d'
+        ? computeCameraFacingYawDeg(project.cameraTrack?.frames, currentFrame)
+        : 0;
+
     const newLabel: AnimatedLabel = {
       id: `lbl_${Date.now().toString(36)}`,
       lotId: selectedLot?.id ?? null,
       text: defaultText,
       mode,
       anchorEnu: anchor,
-      offsetEnu: [0, 0, mode === 'callout_underline' ? 4 : 3],
-      rotationDeg: 0,
-      pitchDeg: mode === 'ground_plane_3d' ? 22 : 0,
+      offsetEnu: [0, 0, mode === 'callout_underline' ? 4 : 6],
+      rotationDeg: facingYaw,
+      pitchDeg: mode === 'ground_plane_3d' ? 45 : 0,
       rollDeg: 0,
       scale: 1.0,
       fontFamily: 'Georgia',
@@ -204,13 +240,27 @@ export const LabelInspector: React.FC = () => {
               <span className="text-slate-300">Style Mode</span>
               <select
                 value={selectedLabel.mode}
-                onChange={(e) =>
-                  updateLabel(selectedLabel.id, { mode: e.target.value as LabelMode })
-                }
+                onChange={(e) => {
+                  const nextMode = e.target.value as LabelMode;
+                  if (nextMode === 'ground_plane_3d' && selectedLabel.mode !== 'ground_plane_3d') {
+                    const facingYaw = computeCameraFacingYawDeg(
+                      project.cameraTrack?.frames,
+                      currentFrame
+                    );
+                    updateLabel(selectedLabel.id, {
+                      mode: nextMode,
+                      rotationDeg: facingYaw,
+                      pitchDeg: selectedLabel.pitchDeg || 45,
+                      rollDeg: 0,
+                    });
+                  } else {
+                    updateLabel(selectedLabel.id, { mode: nextMode, rotationDeg: 0 });
+                  }
+                }}
                 className="w-full bg-surface border border-border rounded px-2 py-1.5 text-slate-100"
               >
-                <option value="callout_underline">Callout Underline</option>
-                <option value="ground_plane_3d">3D Ground Plane</option>
+                <option value="callout_underline">2D Callout Underline</option>
+                <option value="ground_plane_3d">3D Ground Text (Tiltable)</option>
               </select>
             </label>
 
@@ -304,64 +354,81 @@ export const LabelInspector: React.FC = () => {
             />
           </div>
 
-          <div className="space-y-1">
-            <div className="flex justify-between">
-              <span className="text-slate-300">
-                {selectedLabel.mode === 'ground_plane_3d' ? 'Spin Rotation (Z)' : 'Angle / Tilt'}
-              </span>
-              <span className="font-mono text-slate-400">{selectedLabel.rotationDeg.toFixed(1)}°</span>
-            </div>
-            <input
-              type="range"
-              min={-180}
-              max={180}
-              step={1}
-              value={selectedLabel.rotationDeg}
-              onChange={(e) =>
-                updateLabel(selectedLabel.id, { rotationDeg: parseFloat(e.target.value) })
-              }
-              className="w-full h-1.5"
-            />
-          </div>
-
-          {selectedLabel.mode === 'ground_plane_3d' && (
+          {selectedLabel.mode === 'ground_plane_3d' ? (
             <>
               <div className="space-y-1">
                 <div className="flex justify-between">
-                  <span className="text-slate-300">Stand-Up Tilt (Pitch X)</span>
-                  <span className="font-mono text-slate-400">
-                    {(selectedLabel.pitchDeg ?? 0).toFixed(1)}°
+                  <span className="text-slate-200 font-medium">Tilt Up From Ground</span>
+                  <span className="font-mono text-amber-300">
+                    {(selectedLabel.pitchDeg ?? 0).toFixed(0)}°
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={-90}
+                  min={0}
                   max={90}
                   step={1}
-                  value={selectedLabel.pitchDeg ?? 0}
+                  value={Math.max(0, Math.min(90, selectedLabel.pitchDeg ?? 0))}
                   onChange={(e) =>
                     updateLabel(selectedLabel.id, { pitchDeg: parseFloat(e.target.value) })
                   }
                   className="w-full h-1.5"
                 />
                 <div className="flex justify-between text-[10px] text-slate-500">
-                  <span>-90°</span>
-                  <span>0° Flat</span>
-                  <span>+90° Upright</span>
+                  <span>0° Flat on Ground</span>
+                  <span>45° Angled</span>
+                  <span>90° Upright</span>
                 </div>
               </div>
 
               <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Facing Direction (Compass)</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() =>
+                        updateLabel(selectedLabel.id, {
+                          rotationDeg: computeCameraFacingYawDeg(
+                            project.cameraTrack?.frames,
+                            currentFrame
+                          ),
+                        })
+                      }
+                      className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-[10px] text-indigo-300"
+                      title="Aim this 3D label straight at the drone camera (level to horizon)"
+                    >
+                      <Compass className="w-3 h-3" />
+                      Face Camera
+                    </button>
+                    <span className="font-mono text-slate-400">
+                      {selectedLabel.rotationDeg.toFixed(0)}°
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={-180}
+                  max={180}
+                  step={1}
+                  value={selectedLabel.rotationDeg}
+                  onChange={(e) =>
+                    updateLabel(selectedLabel.id, { rotationDeg: parseFloat(e.target.value) })
+                  }
+                  className="w-full h-1.5"
+                />
+              </div>
+
+              <div className="space-y-1">
                 <div className="flex justify-between">
-                  <span className="text-slate-300">Bank Tilt (Roll Y)</span>
+                  <span className="text-slate-300">Horizon Roll (0° = Level)</span>
                   <span className="font-mono text-slate-400">
-                    {(selectedLabel.rollDeg ?? 0).toFixed(1)}°
+                    {(selectedLabel.rollDeg ?? 0).toFixed(0)}°
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={-90}
-                  max={90}
+                  min={-45}
+                  max={45}
                   step={1}
                   value={selectedLabel.rollDeg ?? 0}
                   onChange={(e) =>
@@ -371,6 +438,42 @@ export const LabelInspector: React.FC = () => {
                 />
               </div>
             </>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-300">2D Screen Angle</span>
+                <span className="font-mono text-slate-400">
+                  {selectedLabel.rotationDeg.toFixed(1)}°
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-45}
+                max={45}
+                step={1}
+                value={selectedLabel.rotationDeg}
+                onChange={(e) =>
+                  updateLabel(selectedLabel.id, { rotationDeg: parseFloat(e.target.value) })
+                }
+                className="w-full h-1.5"
+              />
+              <button
+                onClick={() =>
+                  updateLabel(selectedLabel.id, {
+                    mode: 'ground_plane_3d',
+                    rotationDeg: computeCameraFacingYawDeg(
+                      project.cameraTrack?.frames,
+                      currentFrame
+                    ),
+                    pitchDeg: 45,
+                    rollDeg: 0,
+                  })
+                }
+                className="w-full py-1.5 px-2 rounded bg-indigo-500/15 border border-indigo-400/40 hover:bg-indigo-500/25 text-[11px] text-indigo-200 font-medium transition"
+              >
+                Want 3D ground tilt? Switch to 3D Ground Text (Level + Upright)
+              </button>
+            </div>
           )}
 
           {[
