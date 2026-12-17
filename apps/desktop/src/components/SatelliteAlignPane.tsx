@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
-import { Crosshair, MapPin, RotateCcw, Sparkles, Trash2, Wand2 } from 'lucide-react';
+import { Compass, Crosshair, MapPin, RotateCcw, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import type { MapProviderSettings } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import {
   autoMatchLandmarks,
+  fetchTelemetryPreview,
   sampleDemAltitude,
   solveLandmarkAlignment,
 } from '../services/sidecarClient';
@@ -68,6 +69,7 @@ export const SatelliteAlignPane: React.FC = () => {
   const [pickMode, setPickMode] = useState(false);
   const [solving, setSolving] = useState(false);
   const [autoMatching, setAutoMatching] = useState(false);
+  const [snappingTelem, setSnappingTelem] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [solveError, setSolveError] = useState<string | null>(null);
 
@@ -248,6 +250,35 @@ export const SatelliteAlignPane: React.FC = () => {
     }
   }, [track?.landmarks, pendingLandmark, updateLandmark, project.mapSettings]);
 
+  const handleSnapToTelemetry = async () => {
+    if (!project.sourceVideo) return;
+    setSnappingTelem(true);
+    setSolveError(null);
+    try {
+      const res = await fetchTelemetryPreview(project.sourceVideo.path, project.originWgs84);
+      if (res.available && res.intrinsics && res.frames && res.frames.length > 0) {
+        setCameraTrack(
+          {
+            status: 'geo_aligned',
+            intrinsics: res.intrinsics,
+            frames: res.frames,
+            landmarks: [],
+            manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+          },
+          null,
+          res.originWgs84
+        );
+        setStatusMsg('Snapped cleanly to DJI GPS + Gimbal 3D telemetry (zero drift)!');
+      } else {
+        setSolveError(res.reason || 'No DJI telemetry available in this clip.');
+      }
+    } catch (err) {
+      setSolveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSnappingTelem(false);
+    }
+  };
+
   const handleAutoMatch = async () => {
     if (!track || !project.sourceVideo || !project.originWgs84) return;
     const pose =
@@ -345,8 +376,22 @@ export const SatelliteAlignPane: React.FC = () => {
 
       {/* Scrollable Alignment & 3D Nudge Controls */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4">
-        {/* Auto-Match + Landmark Pairs */}
+        {/* Instant DJI Telemetry Snap + Auto-Match */}
         <div className="space-y-2">
+          {project.sourceVideo &&
+            (project.sourceVideo.hasEmbeddedDjiTelemetry ||
+              project.sourceVideo.srtTelemetryPath) && (
+              <button
+                disabled={snappingTelem}
+                onClick={handleSnapToTelemetry}
+                className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 font-semibold text-white transition"
+                title="Recompute clean 3D camera poses directly from DJI GPS + compass yaw + gimbal pitch/roll"
+              >
+                <Compass className="w-3.5 h-3.5" />
+                {snappingTelem ? 'Snapping to DJI Telemetry...' : 'Snap Track to DJI Telemetry (0.2s)'}
+              </button>
+            )}
+
           <button
             disabled={!track || !project.sourceVideo || !project.originWgs84 || autoMatching}
             onClick={handleAutoMatch}

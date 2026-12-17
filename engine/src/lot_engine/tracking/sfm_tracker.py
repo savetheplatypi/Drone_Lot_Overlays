@@ -28,6 +28,7 @@ from ..geo.enu_projection import EnuOrigin, wgs84_batch_to_enu
 from ..media.ffprobe import VideoMetadata, find_ffmpeg_binary, probe_video
 from ..media.srt_parser import (
     TelemetrySample,
+    build_telemetry_camera_poses,
     load_video_telemetry,
     yaw_pitch_roll_to_enu_r_w2c,
 )
@@ -312,10 +313,54 @@ def track_drone_video(
             device=pycolmap.Device.auto,
         )
 
+        # Pre-load DJI telemetry if available so we can inject exact ENU GPS PosePriors
+        # directly into COLMAP bundle adjustment (prevents forward-motion pitch dive & scale drift!)
+        telemetry: List[TelemetrySample] = []
+        telem_origin: Optional[EnuOrigin] = origin_hint
+        has_gps_priors = False
+        if opts.use_telemetry_auto_align and (
+            meta.has_embedded_dji_telemetry or meta.srt_telemetry_path
+        ):
+            telemetry = load_video_telemetry(video_path)
+            if telemetry:
+                if telem_origin is None:
+                    telem_origin = EnuOrigin(
+                        lat_deg=float(np.mean([s.lat for s in telemetry])),
+                        lon_deg=float(np.mean([s.lon for s in telemetry])),
+                        alt_m=float(np.mean([s.abs_alt_m for s in telemetry])),
+                    )
+                telem_map = {s.frame_index: s for s in telemetry}
+                priors_written = 0
+                with pycolmap.Database.open(str(db_path)) as db:
+                    for img in db.read_all_images():
+                        fidx = fname_to_frameidx.get(img.name)
+                        if fidx is None:
+                            continue
+                        samp = telem_map.get(fidx)
+                        if samp is None:
+                            for d in (1, -1, 2, -2):
+                                samp = telem_map.get(fidx + d)
+                                if samp is not None:
+                                    break
+                        if samp is None:
+                            continue
+                        pos_enu = wgs84_batch_to_enu(
+                            [(samp.lat, samp.lon, samp.abs_alt_m)], telem_origin
+                        )[0]
+                        prior = pycolmap.PosePrior(
+                            corr_data_id=img.data_id,
+                            position=pos_enu,
+                            position_covariance=np.diag([4.0, 4.0, 9.0]),
+                            coordinate_system=pycolmap.PosePriorCoordinateSystem.CARTESIAN,
+                        )
+                        db.write_pose_prior(prior)
+                        priors_written += 1
+                has_gps_priors = priors_written >= 6
+
         # Step 3: Incremental 3D SfM + Bundle Adjustment
-        # Lock focal length during incremental registration so high-altitude drone shots
-        # with shallow terrain parallax cannot suffer focal-length collapse on the initial pair.
-        report(0.65, "Solving 3D camera trajectory & bundle adjustment...")
+        # Lock focal length during incremental registration AND use DJI GPS pose priors when
+        # available so forward-pushing drone shots cannot suffer pitch-curve or scale drift!
+        report(0.65, "Solving 3D camera trajectory & GPS-constrained bundle adjustment...")
         mapper_opts = pycolmap.IncrementalPipelineOptions()
         mapper_opts.multiple_models = False
         mapper_opts.extract_colors = False
@@ -324,6 +369,10 @@ def track_drone_video(
         mapper_opts.ba_global_max_num_iterations = 25
         mapper_opts.ba_local_max_num_iterations = 15
         mapper_opts.ba_global_frames_ratio = 1.4
+        if has_gps_priors:
+            mapper_opts.use_prior_position = True
+            mapper_opts.use_robust_loss_on_prior_position = True
+            mapper_opts.prior_position_loss_scale = 2.0
         mapper_opts.num_threads = max(1, (os.cpu_count() or 4) - 1)
 
         recons = pycolmap.incremental_mapping(
@@ -389,22 +438,40 @@ def track_drone_video(
         report(0.85, f"Interpolating smooth 3D camera path across {total_frames} frames...")
         full_sfm_frames = interpolate_keyframes_smooth(kf_poses, start_f, end_f)
 
-        # Step 4: Optional DJI embedded/SRT telemetry auto-alignment!
+        # Step 4: Optional DJI embedded/SRT telemetry auto-alignment & sanity guard!
         aligned_frames: Optional[List[FrameExtrinsics]] = None
         telem_sim3: Optional[Sim3Transform] = None
-        telem_origin: Optional[EnuOrigin] = origin_hint
         telem_scale_m: Optional[float] = None
 
-        if opts.use_telemetry_auto_align and (
-            meta.has_embedded_dji_telemetry or meta.srt_telemetry_path
-        ):
-            report(0.92, "Auto-aligning 3D track using DJI telemetry...")
-            telemetry = load_video_telemetry(video_path)
+        if opts.use_telemetry_auto_align and telemetry:
+            report(0.92, "Aligning & validating 3D track against DJI GPS + gimbal attitude...")
             telem_sim3, telem_origin, telem_scale_m = _try_auto_align_with_telemetry(
-                full_sfm_frames, telemetry, origin_hint=origin_hint
+                full_sfm_frames, telemetry, origin_hint=telem_origin
             )
             if telem_sim3 is not None:
-                aligned_frames = apply_sim3_to_extrinsics(full_sfm_frames, telem_sim3)
+                cand_aligned = apply_sim3_to_extrinsics(full_sfm_frames, telem_sim3)
+                # Validate that visual SfM trajectory didn't diverge wildly from physical DJI GPS
+                # (e.g., pure-forward bas-relief drift > 25m RMS against GPS).
+                telem_by_f = {s.frame_index: s for s in telemetry}
+                errs = []
+                for f in cand_aligned[:: max(1, len(cand_aligned) // 30)]:
+                    s = telem_by_f.get(f.frame_index)
+                    if s is not None and telem_origin is not None:
+                        g_enu = wgs84_batch_to_enu([(s.lat, s.lon, s.abs_alt_m)], telem_origin)[0]
+                        errs.append(float(np.linalg.norm(f.camera_center - g_enu)))
+                mean_gps_err = float(np.mean(errs)) if errs else 0.0
+                if mean_gps_err > 22.0 and telem_origin is not None:
+                    # Fallback to smoothed DJI GPS + gimbal attitude track when monocular SfM
+                    # exhibits severe forward-motion curvature drift, preserving lock across the whole clip.
+                    telem_poses = build_telemetry_camera_poses(
+                        telemetry, telem_origin, start_frame=start_f, end_frame=end_f
+                    )
+                    if len(telem_poses) == len(full_sfm_frames):
+                        aligned_frames = telem_poses
+                    else:
+                        aligned_frames = cand_aligned
+                else:
+                    aligned_frames = cand_aligned
 
         elapsed = time.perf_counter() - t0
         report(1.0, f"3D tracking complete in {elapsed:.1f}s ({len(kf_poses)}/{len(kf_entries)} keyframes locked)")

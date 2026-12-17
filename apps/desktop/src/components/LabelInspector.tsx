@@ -58,7 +58,7 @@ export const LabelInspector: React.FC = () => {
       accentColor: '#0B2E22', // Deep forest underline matching Yellowstone Club aesthetic
       dotColor: '#FFFFFF',
       animation: {
-        inFrame: Math.max(trimStartFrame, currentFrame),
+        inFrame: trimStartFrame,
         outFrame: trimEndFrame,
         preset: mode === 'callout_underline' ? 'underline_reveal' : 'fade',
         transitionFrames: 30,

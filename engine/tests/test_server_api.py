@@ -88,3 +88,13 @@ def test_instant_telemetry_preview_and_auto_match_on_lot901():
     lms = am.json()["landmarks"]
     assert len(lms) >= 4
     print("Auto-matched landmarks on F134:", [(l["name"], l["source"], round(l["pixelX"]), round(l["pixelY"])) for l in lms])
+
+    # 4. Generate 3D DEM topographic elevation contours around Lot 901
+    tc = client.post(
+        "/topo/contours",
+        json={"originWgs84": origin, "radiusMeters": 420.0, "intervalMeters": 10.0},
+    )
+    assert tc.status_code == 200
+    contours = tc.json()["contours"]
+    assert len(contours) >= 15
+    print(f"Generated {len(contours)} 3D DEM topo contour polylines around Lot 901")

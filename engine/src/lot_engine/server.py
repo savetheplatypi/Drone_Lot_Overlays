@@ -33,6 +33,7 @@ from .geo.enu_projection import (
     wgs84_to_enu,
 )
 from .geo.kml_parser import parse_kml_or_kmz
+from .geo.topo_contours import generate_topo_contours_enu
 from .geo.visual_matcher import auto_match_satellite_to_frame
 from .media.exporter import AlphaVideoPipeExporter, ExportConfig
 from .media.ffprobe import find_ffmpeg_binary, probe_video
@@ -160,6 +161,14 @@ class DemSampleRequest(BaseModel):
     mapboxToken: Optional[str] = None
 
 
+class TopoContoursRequest(BaseModel):
+    originWgs84: Dict[str, float]
+    radiusMeters: float = 420.0
+    intervalMeters: float = 10.0
+    demProvider: str = "usgs_3dep_and_terrarium"
+    mapboxToken: Optional[str] = None
+
+
 @app.get("/health")
 def health() -> Dict[str, Any]:
     try:
@@ -204,21 +213,20 @@ def api_parse_kml(req: KmlParseRequest) -> Dict[str, Any]:
 
     dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
 
-    # Establish shared ENU origin at centroid of first lot
+    # Establish shared ENU origin & consistent USGS 3DEP vertical datum bias across origin, lots & topo!
     all_lons = [v[0] for lot in doc.lots for v in lot.vertices_lon_lat]
     all_lats = [v[1] for lot in doc.lots for v in lot.vertices_lon_lat]
     mean_lat = float(np.mean(all_lats))
     mean_lon = float(np.mean(all_lons))
-    origin_elev = dem.sample_elevations([(mean_lat, mean_lon)], refine_us_anchor=True)[0]
+    datum_bias = dem.compute_us_datum_bias(mean_lat, mean_lon)
+    origin_elev = dem.sample_elevations([(mean_lat, mean_lon)], datum_bias_m=datum_bias)[0]
     origin = EnuOrigin(lat_deg=mean_lat, lon_deg=mean_lon, alt_m=origin_elev)
 
     lots_out = []
     for idx, lot in enumerate(doc.lots):
         sub = subdivide_polygon_wgs84(lot.vertices_lon_lat, max_segment_meters=req.maxSegmentMeters)
-        elevs = dem.sample_elevations([(lat, lon) for lon, lat in sub], refine_us_anchor=False)
-        # Apply same USGS datum anchor offset if needed
+        elevs = dem.sample_elevations([(lat, lon) for lon, lat in sub], datum_bias_m=datum_bias)
         if elevs:
-            # Anchor offset is consistent across tiles; sample centroid for quick offset check
             enu_pts = wgs84_batch_to_enu(
                 [(lat, lon, alt) for (lon, lat), alt in zip(sub, elevs)], origin
             )
@@ -700,8 +708,28 @@ def api_align_auto_match(req: AutoMatchRequest) -> Dict[str, Any]:
 @app.post("/dem/sample")
 def api_dem_sample(req: DemSampleRequest) -> Dict[str, Any]:
     dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
-    alt = dem.sample_elevations([(req.lat, req.lon)], refine_us_anchor=False)[0]
+    alt = dem.sample_elevations([(req.lat, req.lon)], refine_us_anchor=True)[0]
     return {"altMeters": alt}
+
+
+@app.post("/topo/contours")
+def api_topo_contours(req: TopoContoursRequest) -> Dict[str, Any]:
+    """Generate 3D ENU topographic elevation contour polylines around originWgs84."""
+    origin = EnuOrigin(
+        lat_deg=req.originWgs84["lat"],
+        lon_deg=req.originWgs84["lon"],
+        alt_m=req.originWgs84.get("altMeters", 0.0),
+    )
+    dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
+    bias = dem.compute_us_datum_bias(origin.lat_deg, origin.lon_deg)
+    contours = generate_topo_contours_enu(
+        origin=origin,
+        dem=dem,
+        radius_meters=req.radiusMeters,
+        interval_m=req.intervalMeters,
+        datum_bias_m=bias,
+    )
+    return {"contours": contours}
 
 
 @app.get("/frame/extract")

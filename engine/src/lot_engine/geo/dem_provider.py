@@ -130,15 +130,35 @@ class DemProvider:
             return None
         return None
 
+    def compute_us_datum_bias(self, lat_deg: float, lon_deg: float) -> float:
+        """Compute local USGS 3DEP minus Terrarium elevation datum bias (meters) once per area."""
+        if self.provider != "usgs_3dep_and_terrarium":
+            return 0.0
+        if not (24.0 <= lat_deg <= 50.0 and -125.0 <= lon_deg <= -66.0):
+            return 0.0
+        usgs_val = self._query_usgs_3dep_point(lat_deg, lon_deg)
+        if usgs_val is None:
+            return 0.0
+        xt, yt = _lat_lon_to_tile_xy(lat_deg, lon_deg, self.zoom)
+        tx, ty = int(math.floor(xt)), int(math.floor(yt))
+        try:
+            tile = self._fetch_tile("aws_terrarium", self.zoom, tx, ty)
+            tile_center = self._sample_tile_bilinear(tile, xt - tx, yt - ty)
+            bias = usgs_val - tile_center
+            return bias if abs(bias) < 80.0 else 0.0
+        except Exception:
+            return 0.0
+
     def sample_elevations(
         self,
         lat_lon_points: Sequence[Tuple[float, float]],
         refine_us_anchor: bool = False,
+        datum_bias_m: Optional[float] = None,
     ) -> List[float]:
         """Return elevation in meters above sea level (WGS84/EGM approx) for each (lat, lon).
 
         Uses fast cached Terrain-RGB tiles for all points (hundreds of polygon vertices in ms)
-        and optionally checks USGS 3DEP at the centroid to remove any vertical datum offset.
+        and applies a consistent USGS 3DEP vertical datum bias when requested.
         """
         if not lat_lon_points:
             return []
@@ -157,25 +177,14 @@ class DemProvider:
                 tile = self._fetch_tile(tile_mode, self.zoom, tx, ty)
                 elevs.append(self._sample_tile_bilinear(tile, fx, fy))
             except Exception:
-                # Offline/network fallback to 0m so app remains usable without internet
                 elevs.append(0.0)
 
-        # Optional high-precision USGS 3DEP datum bias calibration for US coordinates
-        if refine_us_anchor and self.provider == "usgs_3dep_and_terrarium" and elevs:
+        bias = datum_bias_m
+        if bias is None and refine_us_anchor and elevs:
             mean_lat = float(np.mean([p[0] for p in lat_lon_points]))
             mean_lon = float(np.mean([p[1] for p in lat_lon_points]))
-            if 24.0 <= mean_lat <= 50.0 and -125.0 <= mean_lon <= -66.0:
-                usgs_val = self._query_usgs_3dep_point(mean_lat, mean_lon)
-                if usgs_val is not None:
-                    # Compare against tile value at centroid to compute local vertical bias
-                    xt, yt = _lat_lon_to_tile_xy(mean_lat, mean_lon, self.zoom)
-                    tx, ty = int(math.floor(xt)), int(math.floor(yt))
-                    try:
-                        tile = self._fetch_tile(tile_mode, self.zoom, tx, ty)
-                        tile_center = self._sample_tile_bilinear(tile, xt - tx, yt - ty)
-                        bias = usgs_val - tile_center
-                        if abs(bias) < 80.0:  # Sanity guard
-                            elevs = [e + bias for e in elevs]
-                    except Exception:
-                        pass
+            bias = self.compute_us_datum_bias(mean_lat, mean_lon)
+
+        if bias:
+            elevs = [e + bias for e in elevs]
         return elevs

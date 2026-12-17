@@ -1,9 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crosshair, Eye, EyeOff, Film, Loader2, MapPin, Sparkles } from 'lucide-react';
+import { Crosshair, Eye, EyeOff, Film, Loader2, MapPin, Mountain, Sparkles } from 'lucide-react';
 import type { CameraFramePose, Wgs84Origin } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import { GeospatialScene } from '../three/GeospatialScene';
-import { getFrameExtractUrl, getStreamMediaUrl } from '../services/sidecarClient';
+import type { TopoContourLine } from '../three/TopoContourLayer';
+import {
+  fetchTopoContours,
+  getFrameExtractUrl,
+  getStreamMediaUrl,
+} from '../services/sidecarClient';
 
 const WGS84_A = 6378137.0;
 const WGS84_F = 1.0 / 298.257223563;
@@ -102,6 +107,9 @@ export const VideoViewport: React.FC = () => {
 
   const [showOverlay, setShowOverlay] = useState(true);
   const [showPins, setShowPins] = useState(true);
+  const [showTopo, setShowTopo] = useState(false);
+  const [topoContours, setTopoContours] = useState<TopoContourLine[]>([]);
+  const [topoLoading, setTopoLoading] = useState(false);
   const [checkerboardAlpha, setCheckerboardAlpha] = useState(false);
   const [viewportBox, setViewportBox] = useState({ width: 960, height: 540 });
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
@@ -182,6 +190,8 @@ export const VideoViewport: React.FC = () => {
     const gs = new GeospatialScene(canvas, viewportBox.width, viewportBox.height);
     const st = useProjectStore.getState();
     gs.syncContent(st.project.lots, st.project.labels);
+    gs.syncTopoContours(topoContours);
+    gs.setTopoVisible(showTopo);
     sceneRef.current = gs;
 
     return () => {
@@ -189,6 +199,48 @@ export const VideoViewport: React.FC = () => {
       sceneRef.current = null;
     };
   }, [hasVideo]);
+
+  // Fetch 3D DEM topographic contours around originWgs84 whenever user turns Topo on (cached in state)
+  useEffect(() => {
+    if (!project.originWgs84) {
+      setTopoContours([]);
+      return;
+    }
+    if (!showTopo) return;
+    let cancelled = false;
+    setTopoLoading(true);
+    fetchTopoContours({
+      originWgs84: project.originWgs84,
+      radiusMeters: 420,
+      intervalMeters: 10,
+      demProvider: project.mapSettings.demProvider,
+      mapboxToken: project.mapSettings.mapboxToken,
+    })
+      .then((res) => {
+        if (!cancelled) setTopoContours(res.contours);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setTopoLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    showTopo,
+    project.originWgs84?.lat,
+    project.originWgs84?.lon,
+    project.originWgs84?.altMeters,
+    project.mapSettings.demProvider,
+    project.mapSettings.mapboxToken,
+  ]);
+
+  // Keep Three.js TopoContourLayer synced & toggled cleanly
+  useEffect(() => {
+    if (!sceneRef.current) return;
+    sceneRef.current.syncTopoContours(topoContours);
+    sceneRef.current.setTopoVisible(showTopo);
+  }, [topoContours, showTopo, hasVideo]);
 
   // Resize WebGL & Callout canvas cleanly
   useEffect(() => {
@@ -408,6 +460,23 @@ export const VideoViewport: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            disabled={!project.originWgs84}
+            onClick={() => setShowTopo((v) => !v)}
+            className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition disabled:opacity-40 ${
+              showTopo
+                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                : 'bg-surface border-border text-slate-400 hover:bg-slate-800'
+            }`}
+            title="Show/hide 3D DEM elevation contour lines (10m minor / 50m major — never rendered in exports)"
+          >
+            {topoLoading ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Mountain className="w-3 h-3" />
+            )}
+            Topo
+          </button>
           <button
             onClick={() => setShowPins((v) => !v)}
             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${

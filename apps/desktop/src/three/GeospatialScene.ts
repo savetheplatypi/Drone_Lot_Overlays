@@ -8,6 +8,7 @@ import type {
 } from '@shared/schema/project.schema';
 import { KmlLotLayer } from './KmlLotLayer';
 import { AnimatedLabelLayer } from './AnimatedLabelLayer';
+import { TopoContourLayer, type TopoContourLine } from './TopoContourLayer';
 
 /**
  * Unified 3D Geospatial Scene in Three.js.
@@ -21,6 +22,7 @@ export class GeospatialScene {
   public readonly scene = new THREE.Scene();
   public readonly camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 50000);
   public readonly worldGroup = new THREE.Group();
+  public readonly topoLayer = new TopoContourLayer();
   public readonly lotLayer = new KmlLotLayer();
   public readonly labelLayer = new AnimatedLabelLayer();
 
@@ -44,9 +46,18 @@ export class GeospatialScene {
 
     // ENU Z-up coordinate convention
     this.camera.up.set(0, 0, 1);
+    this.worldGroup.add(this.topoLayer.group);
     this.worldGroup.add(this.lotLayer.group);
     this.worldGroup.add(this.labelLayer.group3d);
     this.scene.add(this.worldGroup);
+  }
+
+  public syncTopoContours(contours: TopoContourLine[]): void {
+    this.topoLayer.syncContours(contours);
+  }
+
+  public setTopoVisible(visible: boolean): void {
+    this.topoLayer.setVisible(visible);
   }
 
   public resize(width: number, height: number): void {
@@ -166,6 +177,7 @@ export class GeospatialScene {
   }
 
   public dispose(): void {
+    this.topoLayer.dispose();
     this.lotLayer.dispose();
     this.labelLayer.dispose();
     this.renderer.dispose();

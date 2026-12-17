@@ -331,37 +331,40 @@ def auto_match_satellite_to_frame(
     except Exception:
         pass
 
-    # Fallback / supplement: project 4 well-spaced lot boundary corners from current 3D pose
-    # so the user ALWAYS gets instant draggable starting pins even in heavy winter/summer mismatch!
+    # Fallback / supplement: project well-spaced IN-FRAME lot boundary corners from current 3D pose.
+    # IMPORTANT: Never clamp off-screen vertices to the image border, as clamped coordinates corrupt PnP!
     if len(matches_out) < 4 and len(lot_vertices_lon_lat) >= 4:
-        step = max(1, len(lot_vertices_lon_lat) // 4)
-        chosen_verts = list(lot_vertices_lon_lat)[::step][:4]
-        elevs = dem.sample_elevations([(la, lo) for lo, la in chosen_verts], refine_us_anchor=False)
+        elevs = dem.sample_elevations([(la, lo) for lo, la in lot_vertices_lon_lat], refine_us_anchor=True)
         enu_pts = wgs84_batch_to_enu(
-            [(la, lo, al) for (lo, la), al in zip(chosen_verts, elevs)], origin
+            [(la, lo, al) for (lo, la), al in zip(lot_vertices_lon_lat, elevs)], origin
         )
-        for (lon, lat), alt, enu in zip(chosen_verts, elevs, enu_pts):
+        in_frame_candidates = []
+        margin_x, margin_y = intr.width * 0.04, intr.height * 0.04
+        for (lon, lat), alt, enu in zip(lot_vertices_lon_lat, elevs, enu_pts):
             pc = pose.R_w2c @ enu + pose.t_w2c
-            if pc[2] <= 1.0:
+            if pc[2] <= 2.0:
                 continue
             px = float(intr.fx * (pc[0] / pc[2]) + intr.cx)
             py = float(intr.fy * (pc[1] / pc[2]) + intr.cy)
-            # Clamp slightly inside frame so user can immediately see & drag every pin
-            px = max(40.0, min(intr.width - 40.0, px))
-            py = max(40.0, min(intr.height - 40.0, py))
-            matches_out.append(
-                AutoLandmarkMatch(
-                    lat=float(lat),
-                    lon=float(lon),
-                    alt_m=float(alt),
-                    frame_index=frame_index,
-                    pixel_x=px,
-                    pixel_y=py,
-                    confidence=0.65,
-                    source="projected_seed",
+            if margin_x <= px <= intr.width - margin_x and margin_y <= py <= intr.height - margin_y:
+                in_frame_candidates.append((lat, lon, alt, px, py))
+
+        if in_frame_candidates:
+            step = max(1, len(in_frame_candidates) // max(1, max_landmarks - len(matches_out)))
+            for lat, lon, alt, px, py in in_frame_candidates[::step]:
+                matches_out.append(
+                    AutoLandmarkMatch(
+                        lat=float(lat),
+                        lon=float(lon),
+                        alt_m=float(alt),
+                        frame_index=frame_index,
+                        pixel_x=px,
+                        pixel_y=py,
+                        confidence=0.65,
+                        source="projected_seed",
+                    )
                 )
-            )
-            if len(matches_out) >= max_landmarks:
-                break
+                if len(matches_out) >= max_landmarks:
+                    break
 
     return matches_out

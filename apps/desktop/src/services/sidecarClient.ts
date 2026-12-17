@@ -183,6 +183,22 @@ export async function sampleDemAltitude(
   return postJson('/dem/sample', { lat, lon, demProvider, mapboxToken });
 }
 
+export async function fetchTopoContours(params: {
+  originWgs84: Wgs84Origin;
+  radiusMeters?: number;
+  intervalMeters?: number;
+  demProvider?: string;
+  mapboxToken?: string;
+}): Promise<{
+  contours: Array<{
+    elevationM: number;
+    isMajor: boolean;
+    pointsEnu: Array<[number, number, number]>;
+  }>;
+}> {
+  return postJson('/topo/contours', params);
+}
+
 export async function startAlphaExport(params: {
   codec: ExportCodecPreset;
   outputPath: string;
