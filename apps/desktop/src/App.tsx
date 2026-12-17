@@ -4,6 +4,7 @@ import {
   Download,
   Film,
   FolderOpen,
+  HelpCircle,
   Layers,
   MapPin,
   PanelRightClose,
@@ -33,6 +34,7 @@ import { LotInspector } from './components/LotInspector';
 import { LabelInspector } from './components/LabelInspector';
 import { TimelineBar } from './components/TimelineBar';
 import { ExportDialog } from './components/ExportDialog';
+import { HelpModal } from './components/HelpModal';
 import { SettingsModal } from './components/SettingsModal';
 
 export const App: React.FC = () => {
@@ -63,6 +65,7 @@ export const App: React.FC = () => {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(370);
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
@@ -119,6 +122,18 @@ export const App: React.FC = () => {
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
       ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setHelpOpen(false);
+        setSettingsOpen(false);
+        return;
+      }
+
+      if (e.key === '?' || e.key === 'F1') {
+        e.preventDefault();
+        setHelpOpen((v) => !v);
         return;
       }
 
@@ -685,6 +700,13 @@ export const App: React.FC = () => {
             <Settings className="w-4 h-4" />
           </button>
           <button
+            onClick={() => setHelpOpen(true)}
+            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
+            title="Help & Keyboard Shortcuts (?)"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+          <button
             onClick={() => setSidebarOpen((v) => !v)}
             className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
             title={sidebarOpen ? 'Hide Right Panel' : 'Show Right Panel'}
@@ -777,6 +799,7 @@ export const App: React.FC = () => {
 
       <ExportDialog open={exportOpen} onClose={() => setExportOpen(false)} />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 };
