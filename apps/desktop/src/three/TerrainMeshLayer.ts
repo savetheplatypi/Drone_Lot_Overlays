@@ -88,9 +88,9 @@ export class TerrainMeshLayer {
         const idx = r * cols + c;
         positions[idx * 3] = e;
         positions[idx * 3 + 1] = n;
-        // Sit -3.5m underneath the visible DEM surface so convex grid edges can never poke through
-        // close-up lot fills, while mountain ridges still cleanly occlude far-side lots behind them!
-        positions[idx * 3 + 2] = zValues[idx] - 3.5;
+        // Sit -2.5m underneath the 96x96 DEM surface so close-up lots stay watertight while steep
+        // mountain ridges still cleanly occlude far-side lots behind them!
+        positions[idx * 3 + 2] = zValues[idx] - 2.5;
       }
     }
 

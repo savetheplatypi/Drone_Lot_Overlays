@@ -99,7 +99,7 @@ def test_instant_telemetry_preview_and_auto_match_on_lot901():
     contours = tc_body["contours"]
     tgrid = tc_body["terrainGrid"]
     assert len(contours) >= 15
-    assert tgrid["rows"] == 64 and tgrid["cols"] == 64 and len(tgrid["zValues"]) == 4096
+    assert tgrid["rows"] == 96 and tgrid["cols"] == 96 and len(tgrid["zValues"]) == 9216
     print(f"Generated {len(contours)} 3D DEM topo contour polylines + 64x64 terrain depth grid")
 
     # 5. Multi-frame 3-frame DJI + Satellite auto-calibration across F0..F1400

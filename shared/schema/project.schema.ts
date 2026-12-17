@@ -170,5 +170,7 @@ export interface LotProject {
   cameraTrack: CameraTrackData | null;
   lots: LotFeature[];
   labels: AnimatedLabel[];
+  /** Unified top-to-bottom timeline stacking order mixing lots & labels ("lot:<id>" | "label:<id>") */
+  timelineOrder?: string[];
   mapSettings: MapProviderSettings;
 }

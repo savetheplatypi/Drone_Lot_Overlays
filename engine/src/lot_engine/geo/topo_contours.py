@@ -59,10 +59,10 @@ def generate_topo_and_terrain_enu(
     e_axis = enu_grid[0, :, 0]  # East across columns (x)
     n_axis = enu_grid[:, 0, 1]  # North across rows (y)
 
-    # Downsample heightfield to 64x64 for lightweight Three.js depth occluder & lot interior draping
-    mesh_n = 64
+    # Export full 96x96 heightfield (~8.8m spacing) for sharper close-to-ground lot draping & occlusion
+    mesh_n = grid_size
     z_rel_full = (enu_grid[:, :, 2]).astype(np.float32)
-    z_rel_mesh = cv2.resize(z_rel_full, (mesh_n, mesh_n), interpolation=cv2.INTER_LINEAR)
+    z_rel_mesh = z_rel_full if mesh_n == grid_size else cv2.resize(z_rel_full, (mesh_n, mesh_n), interpolation=cv2.INTER_LINEAR)
     terrain_grid = {
         "rows": mesh_n,
         "cols": mesh_n,

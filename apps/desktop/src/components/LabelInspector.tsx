@@ -72,10 +72,7 @@ export const LabelInspector: React.FC = () => {
           ? selectedLot.name
           : 'Homesite 901';
 
-    const facingYaw =
-      mode === 'ground_plane_3d'
-        ? computeCameraFacingYawDeg(project.cameraTrack?.frames, currentFrame)
-        : 0;
+    const facingYaw = computeCameraFacingYawDeg(project.cameraTrack?.frames, currentFrame);
 
     const newLabel: AnimatedLabel = {
       id: `lbl_${Date.now().toString(36)}`,
@@ -83,9 +80,9 @@ export const LabelInspector: React.FC = () => {
       text: defaultText,
       mode,
       anchorEnu: anchor,
-      offsetEnu: [0, 0, mode === 'callout_underline' ? 4 : 6],
+      offsetEnu: [0, 0, mode === 'callout_underline' ? 6 : 5],
       rotationDeg: facingYaw,
-      pitchDeg: mode === 'ground_plane_3d' ? 45 : 0,
+      pitchDeg: mode === 'callout_underline' ? 65 : 45,
       rollDeg: 0,
       scale: 1.0,
       fontFamily: 'Georgia',
@@ -242,25 +239,15 @@ export const LabelInspector: React.FC = () => {
                 value={selectedLabel.mode}
                 onChange={(e) => {
                   const nextMode = e.target.value as LabelMode;
-                  if (nextMode === 'ground_plane_3d' && selectedLabel.mode !== 'ground_plane_3d') {
-                    const facingYaw = computeCameraFacingYawDeg(
-                      project.cameraTrack?.frames,
-                      currentFrame
-                    );
-                    updateLabel(selectedLabel.id, {
-                      mode: nextMode,
-                      rotationDeg: facingYaw,
-                      pitchDeg: selectedLabel.pitchDeg || 45,
-                      rollDeg: 0,
-                    });
-                  } else {
-                    updateLabel(selectedLabel.id, { mode: nextMode, rotationDeg: 0 });
-                  }
+                  updateLabel(selectedLabel.id, {
+                    mode: nextMode,
+                    pitchDeg: selectedLabel.pitchDeg ?? (nextMode === 'callout_underline' ? 65 : 45),
+                  });
                 }}
                 className="w-full bg-surface border border-border rounded px-2 py-1.5 text-slate-100"
               >
-                <option value="callout_underline">2D Callout Underline</option>
-                <option value="ground_plane_3d">3D Ground Text (Tiltable)</option>
+                <option value="callout_underline">3D Callout Underline</option>
+                <option value="ground_plane_3d">3D Ground Text</option>
               </select>
             </label>
 
@@ -354,127 +341,117 @@ export const LabelInspector: React.FC = () => {
             />
           </div>
 
-          {selectedLabel.mode === 'ground_plane_3d' ? (
-            <>
-              <div className="space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-slate-200 font-medium">Tilt Up From Ground</span>
-                  <span className="font-mono text-amber-300">
-                    {(selectedLabel.pitchDeg ?? 0).toFixed(0)}°
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={90}
-                  step={1}
-                  value={Math.max(0, Math.min(90, selectedLabel.pitchDeg ?? 0))}
-                  onChange={(e) =>
-                    updateLabel(selectedLabel.id, { pitchDeg: parseFloat(e.target.value) })
-                  }
-                  className="w-full h-1.5"
-                />
-                <div className="flex justify-between text-[10px] text-slate-500">
-                  <span>0° Flat on Ground</span>
-                  <span>45° Angled</span>
-                  <span>90° Upright</span>
-                </div>
-              </div>
+          {/* 3D Tilt Up From Ground (Default for ALL Labels — Always Level to Horizon!) */}
+          <div className="space-y-1">
+            <div className="flex justify-between">
+              <span className="text-slate-200 font-medium">Tilt Up From Ground</span>
+              <span className="font-mono text-amber-300">
+                {(selectedLabel.pitchDeg ?? (selectedLabel.mode === 'callout_underline' ? 65 : 45)).toFixed(0)}°
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={90}
+              step={1}
+              value={Math.max(
+                0,
+                Math.min(
+                  90,
+                  selectedLabel.pitchDeg ?? (selectedLabel.mode === 'callout_underline' ? 65 : 45)
+                )
+              )}
+              onChange={(e) =>
+                updateLabel(selectedLabel.id, { pitchDeg: parseFloat(e.target.value) })
+              }
+              className="w-full h-1.5"
+            />
+            <div className="flex justify-between text-[10px] text-slate-500">
+              <span>0° Flat on Ground</span>
+              <span>45° Angled</span>
+              <span>90° Upright</span>
+            </div>
+          </div>
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-300">Facing Direction (Compass)</span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() =>
-                        updateLabel(selectedLabel.id, {
-                          rotationDeg: computeCameraFacingYawDeg(
-                            project.cameraTrack?.frames,
-                            currentFrame
-                          ),
-                        })
-                      }
-                      className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-[10px] text-indigo-300"
-                      title="Aim this 3D label straight at the drone camera (level to horizon)"
-                    >
-                      <Compass className="w-3 h-3" />
-                      Face Camera
-                    </button>
-                    <span className="font-mono text-slate-400">
-                      {selectedLabel.rotationDeg.toFixed(0)}°
-                    </span>
-                  </div>
-                </div>
-                <input
-                  type="range"
-                  min={-180}
-                  max={180}
-                  step={1}
-                  value={selectedLabel.rotationDeg}
-                  onChange={(e) =>
-                    updateLabel(selectedLabel.id, { rotationDeg: parseFloat(e.target.value) })
-                  }
-                  className="w-full h-1.5"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-slate-300">Horizon Roll (0° = Level)</span>
-                  <span className="font-mono text-slate-400">
-                    {(selectedLabel.rollDeg ?? 0).toFixed(0)}°
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-45}
-                  max={45}
-                  step={1}
-                  value={selectedLabel.rollDeg ?? 0}
-                  onChange={(e) =>
-                    updateLabel(selectedLabel.id, { rollDeg: parseFloat(e.target.value) })
-                  }
-                  className="w-full h-1.5"
-                />
-              </div>
-            </>
-          ) : (
-            <div className="space-y-1.5">
-              <div className="flex justify-between">
-                <span className="text-slate-300">2D Screen Angle</span>
-                <span className="font-mono text-slate-400">
-                  {selectedLabel.rotationDeg.toFixed(1)}°
-                </span>
-              </div>
-              <input
-                type="range"
-                min={-45}
-                max={45}
-                step={1}
-                value={selectedLabel.rotationDeg}
-                onChange={(e) =>
-                  updateLabel(selectedLabel.id, { rotationDeg: parseFloat(e.target.value) })
-                }
-                className="w-full h-1.5"
-              />
+          {/* Cardinal Facing Direction (N / E / S / W + Face Camera + 360° Compass) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-300">Facing Direction (Cardinal)</span>
+              <span className="font-mono text-slate-400">
+                {((((180 - selectedLabel.rotationDeg) % 360) + 360) % 360).toFixed(0)}°
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1">
+              {[
+                { label: 'N', deg: 180, title: 'Face North' },
+                { label: 'E', deg: 90, title: 'Face East' },
+                { label: 'S', deg: 0, title: 'Face South' },
+                { label: 'W', deg: -90, title: 'Face West' },
+              ].map((card) => {
+                const active = Math.abs((((selectedLabel.rotationDeg - card.deg + 180) % 360) + 360) % 360 - 180) < 3;
+                return (
+                  <button
+                    key={card.label}
+                    onClick={() => updateLabel(selectedLabel.id, { rotationDeg: card.deg })}
+                    title={card.title}
+                    className={`py-1 rounded text-[11px] font-semibold border transition ${
+                      active
+                        ? 'bg-indigo-600 border-indigo-400 text-white'
+                        : 'bg-surface border-border hover:bg-slate-700 text-slate-200'
+                    }`}
+                  >
+                    {card.label}
+                  </button>
+                );
+              })}
               <button
                 onClick={() =>
                   updateLabel(selectedLabel.id, {
-                    mode: 'ground_plane_3d',
                     rotationDeg: computeCameraFacingYawDeg(
                       project.cameraTrack?.frames,
                       currentFrame
                     ),
-                    pitchDeg: 45,
-                    rollDeg: 0,
                   })
                 }
-                className="w-full py-1.5 px-2 rounded bg-indigo-500/15 border border-indigo-400/40 hover:bg-indigo-500/25 text-[11px] text-indigo-200 font-medium transition"
+                className="flex items-center justify-center gap-0.5 py-1 rounded bg-surface border border-indigo-500/40 hover:bg-indigo-500/20 text-[10px] font-semibold text-indigo-300"
+                title="Aim straight at the drone camera"
               >
-                Want 3D ground tilt? Switch to 3D Ground Text (Level + Upright)
+                <Compass className="w-3 h-3" />
+                Cam
               </button>
             </div>
-          )}
+            <input
+              type="range"
+              min={-180}
+              max={180}
+              step={1}
+              value={selectedLabel.rotationDeg}
+              onChange={(e) =>
+                updateLabel(selectedLabel.id, { rotationDeg: parseFloat(e.target.value) })
+              }
+              className="w-full h-1.5"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex justify-between">
+              <span className="text-slate-300">Horizon Roll (0° = Level)</span>
+              <span className="font-mono text-slate-400">
+                {(selectedLabel.rollDeg ?? 0).toFixed(0)}°
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-45}
+              max={45}
+              step={1}
+              value={selectedLabel.rollDeg ?? 0}
+              onChange={(e) =>
+                updateLabel(selectedLabel.id, { rollDeg: parseFloat(e.target.value) })
+              }
+              className="w-full h-1.5"
+            />
+          </div>
 
           {[
             { name: 'Offset East (X)', idx: 0 },

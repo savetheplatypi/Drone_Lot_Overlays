@@ -2,20 +2,29 @@ import * as THREE from 'three';
 import type { AnimatedLabel, LotFeature } from '@shared/schema/project.schema';
 import { computeAnimationFactor } from './KmlLotLayer';
 
+interface Label3dEntry {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  tex: THREE.CanvasTexture;
+  lastFactor: number;
+}
+
 /**
- * Renders both label styles observed in real estate drone overlays:
- * 1. `ground_plane_3d`: Crisp high-DPI 3D text sitting on (or tilted upright above!) the lot slope
- *    with full 3-axis rotation (Spin, Stand-Up Pitch Tilt, Bank Roll) — always rendered cleanly ON TOP
- *    of the lot fill with pure bright foreground color.
- * 2. `callout_underline`: Native vector-crisp 2D Canvas typography with animated underline bar + dot
- *    anchored to exact projected 3D world coordinates.
+ * Unified 3D Label Layer for both styles:
+ * 1. `callout_underline`: Crisp high-DPI typography with animated underline bar + endpoint dot,
+ *    rendered natively in 3D world space so it tilts cleanly up from the ground (always level
+ *    to the horizon!) and rotates to any cardinal direction (N / E / S / W / Face Camera).
+ * 2. `ground_plane_3d`: Crisp high-DPI 3D ground text (e.g., "6.62 ACRES") tilting smoothly
+ *    from 0° flat on the ground to 90° upright facing the viewer.
+ *
+ * All labels render directly inside WebGL (so both live preview and ProRes 4444 alpha exports
+ * are 100% pixel-identical).
  */
 export class AnimatedLabelLayer {
   public readonly group3d = new THREE.Group();
-  private planeMeshes = new Map<
-    string,
-    { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; tex: THREE.CanvasTexture }
-  >();
+  private planeMeshes = new Map<string, Label3dEntry>();
 
   public dispose(): void {
     for (const entry of this.planeMeshes.values()) {
@@ -27,67 +36,112 @@ export class AnimatedLabelLayer {
     this.group3d.clear();
   }
 
-  private buildGroundTextTexture(label: AnimatedLabel): {
-    tex: THREE.CanvasTexture;
-    aspect: number;
-  } {
-    const canvas = document.createElement('canvas');
-    const w = 2048;
-    const h = 512;
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d')!;
+  private drawLabelCanvas(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    label: AnimatedLabel,
+    factor: number
+  ): void {
     ctx.clearRect(0, 0, w, h);
+    if (factor <= 0.001) return;
 
     const stylePrefix = `${label.fontItalic ? 'italic ' : ''}${Math.max(500, label.fontWeight)} `;
+
+    if (label.mode === 'callout_underline') {
+      const fontSize = 188;
+      ctx.font = `${stylePrefix}${fontSize}px "${label.fontFamily}", Georgia, serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+
+      const metrics = ctx.measureText(label.text);
+      const textWidth = Math.min(w - 180, metrics.width);
+      const barWidth = textWidth + 96;
+      const barHeight = 16;
+      const barY = h * 0.64;
+
+      let textAlpha = factor;
+      let textOffsetY = 0;
+      let lineProgress = 1;
+
+      if (label.animation.preset === 'underline_reveal') {
+        lineProgress = Math.min(1, factor * 1.45);
+        const tProg = Math.max(0, Math.min(1, (factor - 0.22) / 0.78));
+        textAlpha = tProg;
+        textOffsetY = (1 - tProg) * 58;
+      } else if (label.animation.preset === 'slide_up') {
+        textOffsetY = (1 - factor) * 90;
+        lineProgress = factor;
+      }
+
+      const currentBarW = barWidth * lineProgress;
+      const barLeft = w / 2 - barWidth / 2;
+
+      // Crisp accent underline bar
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, factor * 1.15);
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetY = 4;
+      ctx.fillStyle = label.accentColor;
+      ctx.fillRect(barLeft, barY, currentBarW, barHeight);
+
+      // Endpoint dot
+      if (lineProgress > 0.05) {
+        const dotRadius = 14;
+        const dotX = barLeft + currentBarW + 30;
+        const dotY = barY + barHeight / 2;
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, dotRadius, 0, Math.PI * 2);
+        ctx.fillStyle = label.dotColor;
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Clipped reveal text (drawn twice for bold anti-aliased punch)
+      if (textAlpha > 0.01) {
+        ctx.save();
+        if (label.animation.preset === 'underline_reveal') {
+          ctx.beginPath();
+          ctx.rect(0, 0, w, barY - 4);
+          ctx.clip();
+        }
+        ctx.globalAlpha = textAlpha;
+        const baselineY = barY - 22 + textOffsetY;
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+        ctx.shadowBlur = 16;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 5;
+        ctx.fillStyle = label.fontColor;
+        ctx.fillText(label.text, w / 2, baselineY);
+
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.fillText(label.text, w / 2, baselineY);
+        ctx.restore();
+      }
+      return;
+    }
+
+    // Standard 3D Ground Text (double-pass for crisp bright serifs over red fills)
     ctx.font = `${stylePrefix}230px "${label.fontFamily}", Georgia, serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.globalAlpha = factor;
 
-    // Crisp drop shadow + solid opaque fill (drawn twice so anti-aliased thin serifs never look washed out)
+    const slideY = label.animation.preset === 'slide_up' ? (1 - factor) * 65 : 0;
+
     ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
     ctx.shadowBlur = 14;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 5;
     ctx.fillStyle = label.fontColor;
-    ctx.fillText(label.text, w / 2, h / 2);
+    ctx.fillText(label.text, w / 2, h / 2 + slideY);
 
     ctx.shadowColor = 'transparent';
     ctx.shadowBlur = 0;
     ctx.fillStyle = label.fontColor;
-    ctx.fillText(label.text, w / 2, h / 2);
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = 16;
-    // LinearFilter prevents mipmap alpha bleed that made grazing-angle white text look pink over red fills
-    tex.minFilter = THREE.LinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.generateMipmaps = false;
-    tex.needsUpdate = true;
-    return { tex, aspect: w / h };
-  }
-
-  private estimateLotPlaneNormal(lot?: LotFeature): THREE.Vector3 {
-    if (!lot || lot.drapedVerticesEnu.length < 3) {
-      return new THREE.Vector3(0, 0, 1);
-    }
-    const pts = lot.drapedVerticesEnu;
-    let nx = 0,
-      ny = 0,
-      nz = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const curr = pts[i];
-      const next = pts[(i + 1) % pts.length];
-      nx += (curr[1] - next[1]) * (curr[2] + next[2]);
-      ny += (curr[2] - next[2]) * (curr[0] + next[0]);
-      nz += (curr[0] - next[0]) * (curr[1] + next[1]);
-    }
-    const normal = new THREE.Vector3(nx, ny, nz);
-    if (normal.lengthSq() < 1e-6) return new THREE.Vector3(0, 0, 1);
-    normal.normalize();
-    if (normal.z < 0) normal.negate();
-    return normal;
+    ctx.fillText(label.text, w / 2, h / 2 + slideY);
   }
 
   public sync3dLabels(labels: AnimatedLabel[], _lots: LotFeature[]): void {
@@ -95,10 +149,25 @@ export class AnimatedLabelLayer {
 
     for (let idx = 0; idx < labels.length; idx++) {
       const label = labels[idx];
-      if (label.mode !== 'ground_plane_3d') continue;
+      const w = 2048;
+      const h = 512;
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d')!;
+      this.drawLabelCanvas(ctx, w, h, label, 1.0);
 
-      const { tex, aspect } = this.buildGroundTextTexture(label);
-      const worldHeight = 14 * label.scale;
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 16;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = false;
+      tex.needsUpdate = true;
+
+      const aspect = w / h;
+      const baseHeight = label.mode === 'callout_underline' ? 16 : 14;
+      const worldHeight = baseHeight * label.scale;
       const worldWidth = worldHeight * aspect;
       const geom = new THREE.PlaneGeometry(worldWidth, worldHeight);
       const mat = new THREE.MeshBasicMaterial({
@@ -112,7 +181,7 @@ export class AnimatedLabelLayer {
       });
 
       const mesh = new THREE.Mesh(geom, mat);
-      // High renderOrder guarantees 3D text ALWAYS renders brightly ON TOP of red fills & white borders;
+      // High renderOrder guarantees labels ALWAYS render cleanly ON TOP of red fills & white borders;
       // top label in timeline (index 0) gets the highest renderOrder so it draws on top!
       mesh.renderOrder = 100 + (labels.length - 1 - idx);
 
@@ -124,16 +193,18 @@ export class AnimatedLabelLayer {
       mesh.position.copy(pos);
 
       // Level-to-horizon 3D rotation in ENU (+Z Up):
-      // 1. qYaw:   Rotate around world +Z (vertical pole) to face the viewer horizontally (ALWAYS level!)
-      // 2. qPitch: Hinge straight UP from flat ground (0° flat -> 90° upright) around level baseline (+X)
-      // 3. qBank:  Optional subtle slope roll around text normal (local +Z, default 0° = dead level)
+      // 1. qYaw:   Compass Facing Direction around vertical +Z (N/E/S/W or Face Camera — ALWAYS level!)
+      // 2. qPitch: Tilt Up From Ground (0° flat -> 90° upright) around level horizontal baseline (+X)
+      // 3. qBank:  Optional subtle horizon roll around local +Z (default 0° = dead level)
+      const defaultPitch = label.mode === 'callout_underline' ? 65 : 45;
+      const pitchDeg = label.pitchDeg ?? defaultPitch;
       const qYaw = new THREE.Quaternion().setFromAxisAngle(
         new THREE.Vector3(0, 0, 1),
         THREE.MathUtils.degToRad(label.rotationDeg)
       );
       const qPitch = new THREE.Quaternion().setFromAxisAngle(
         new THREE.Vector3(1, 0, 0),
-        THREE.MathUtils.degToRad(label.pitchDeg ?? 0)
+        THREE.MathUtils.degToRad(pitchDeg)
       );
       const qBank = new THREE.Quaternion().setFromAxisAngle(
         new THREE.Vector3(0, 0, 1),
@@ -142,7 +213,14 @@ export class AnimatedLabelLayer {
       mesh.quaternion.copy(qYaw).multiply(qPitch).multiply(qBank);
 
       this.group3d.add(mesh);
-      this.planeMeshes.set(label.id, { mesh, mat, tex });
+      this.planeMeshes.set(label.id, {
+        mesh,
+        mat,
+        canvas,
+        ctx,
+        tex,
+        lastFactor: 1.0,
+      });
     }
   }
 
@@ -160,117 +238,48 @@ export class AnimatedLabelLayer {
         label.animation.preset
       );
       entry.mesh.visible = factor > 0.001;
-      entry.mat.opacity = factor;
+      if (!entry.mesh.visible) continue;
+
+      const needsCanvasAnim =
+        label.animation.preset === 'underline_reveal' || label.animation.preset === 'slide_up';
+
+      if (needsCanvasAnim) {
+        entry.mat.opacity = 1.0;
+        if (Math.abs(factor - entry.lastFactor) > 0.004) {
+          this.drawLabelCanvas(
+            entry.ctx,
+            entry.canvas.width,
+            entry.canvas.height,
+            label,
+            factor
+          );
+          entry.tex.needsUpdate = true;
+          entry.lastFactor = factor;
+        }
+      } else {
+        if (entry.lastFactor < 0.999) {
+          this.drawLabelCanvas(entry.ctx, entry.canvas.width, entry.canvas.height, label, 1.0);
+          entry.tex.needsUpdate = true;
+          entry.lastFactor = 1.0;
+        }
+        entry.mat.opacity = factor;
+      }
     }
   }
 
   /**
-   * Renders crisp vector 2D Callout Labels (underlined text + endpoint dot) onto any 2D canvas.
+   * Kept for backwards-compatible signature with GeospatialScene / AlphaExporter;
+   * all labels (both Callout Underline and 3D Ground Text) now render natively in WebGL 3D.
    */
   public draw2dCalloutLabels(
-    ctx: CanvasRenderingContext2D,
-    labels: AnimatedLabel[],
-    frameIndex: number,
-    camera: THREE.Camera,
-    worldGroupMatrix: THREE.Matrix4,
-    canvasWidth: number,
-    canvasHeight: number
+    _ctx: CanvasRenderingContext2D,
+    _labels: AnimatedLabel[],
+    _frameIndex: number,
+    _camera: THREE.Camera,
+    _worldGroupMatrix: THREE.Matrix4,
+    _canvasWidth: number,
+    _canvasHeight: number
   ): void {
-    const dpiScale = canvasHeight / 1080;
-
-    // Draw bottom-to-top so label #1 at the top of the timeline always renders on top
-    for (let idx = labels.length - 1; idx >= 0; idx--) {
-      const label = labels[idx];
-      if (label.mode !== 'callout_underline') continue;
-
-      const anim = label.animation;
-      const factor = computeAnimationFactor(
-        frameIndex,
-        anim.inFrame,
-        anim.outFrame,
-        anim.transitionFrames,
-        anim.preset
-      );
-      if (factor <= 0.001) continue;
-
-      const worldPt = new THREE.Vector3(
-        label.anchorEnu[0] + label.offsetEnu[0],
-        label.anchorEnu[1] + label.offsetEnu[1],
-        label.anchorEnu[2] + label.offsetEnu[2]
-      ).applyMatrix4(worldGroupMatrix);
-
-      const ndc = worldPt.clone().project(camera);
-      if (ndc.z < -1 || ndc.z > 1) continue;
-
-      const sx = (ndc.x * 0.5 + 0.5) * canvasWidth;
-      const sy = (-ndc.y * 0.5 + 0.5) * canvasHeight;
-
-      const fontSizePx = label.fontSize * label.scale * dpiScale;
-      const stylePrefix = `${label.fontItalic ? 'italic ' : ''}${label.fontWeight} `;
-
-      ctx.save();
-      ctx.translate(sx, sy);
-      if (Math.abs(label.rotationDeg) > 0.01) {
-        ctx.rotate((label.rotationDeg * Math.PI) / 180);
-      }
-
-      ctx.font = `${stylePrefix}${fontSizePx}px "${label.fontFamily}", Georgia, serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-
-      const metrics = ctx.measureText(label.text);
-      const textWidth = metrics.width;
-      const barWidth = textWidth + 24 * dpiScale;
-      const barHeight = Math.max(2, 4.2 * dpiScale);
-      const barY = 6 * dpiScale;
-
-      let textAlpha = factor;
-      let textOffsetY = 0;
-      let lineProgress = 1;
-
-      if (anim.preset === 'underline_reveal') {
-        lineProgress = Math.min(1, factor * 1.45);
-        const tProg = Math.max(0, Math.min(1, (factor - 0.25) / 0.75));
-        textAlpha = tProg;
-        textOffsetY = (1 - tProg) * (14 * dpiScale);
-      } else if (anim.preset === 'slide_up') {
-        textOffsetY = (1 - factor) * (24 * dpiScale);
-        lineProgress = factor;
-      }
-
-      const currentBarW = barWidth * lineProgress;
-      const barLeft = -barWidth / 2;
-      ctx.globalAlpha = Math.min(1, factor * 1.15);
-      ctx.fillStyle = label.accentColor;
-      ctx.fillRect(barLeft, barY, currentBarW, barHeight);
-
-      if (lineProgress > 0.05) {
-        const dotRadius = Math.max(2, 3.2 * dpiScale);
-        const dotX = barLeft + currentBarW + 8 * dpiScale;
-        const dotY = barY + barHeight / 2;
-        ctx.beginPath();
-        ctx.arc(dotX, dotY, dotRadius, 0, Math.PI * 2);
-        ctx.fillStyle = label.dotColor;
-        ctx.fill();
-      }
-
-      if (textAlpha > 0.01) {
-        ctx.save();
-        if (anim.preset === 'underline_reveal') {
-          ctx.beginPath();
-          ctx.rect(-barWidth, -fontSizePx * 1.6, barWidth * 2, fontSizePx * 1.6 + barY);
-          ctx.clip();
-        }
-        ctx.globalAlpha = textAlpha;
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-        ctx.shadowBlur = 8 * dpiScale;
-        ctx.shadowOffsetY = 2 * dpiScale;
-        ctx.fillStyle = label.fontColor;
-        ctx.fillText(label.text, 0, textOffsetY);
-        ctx.restore();
-      }
-
-      ctx.restore();
-    }
+    // All labels now render natively in 3D space inside WebGL.
   }
 }

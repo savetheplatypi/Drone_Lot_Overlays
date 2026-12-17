@@ -34,8 +34,42 @@ function createEmptyProject(): LotProject {
     cameraTrack: null,
     lots: [],
     labels: [],
+    timelineOrder: [],
     mapSettings: { ...DEFAULT_MAP_SETTINGS },
   };
+}
+
+/**
+ * Compute the canonical unified top-to-bottom timeline order mixing Lots & Labels freely.
+ * Each entry is `"lot:<id>"` or `"label:<id>"`.
+ */
+export function getUnifiedTimelineOrder(project: LotProject): string[] {
+  const validLotKeys = new Set(project.lots.map((l) => `lot:${l.id}`));
+  const validLabelKeys = new Set(project.labels.map((lb) => `label:${lb.id}`));
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (const key of project.timelineOrder ?? []) {
+    if ((validLotKeys.has(key) || validLabelKeys.has(key)) && !seen.has(key)) {
+      out.push(key);
+      seen.add(key);
+    }
+  }
+  for (const l of project.lots) {
+    const k = `lot:${l.id}`;
+    if (!seen.has(k)) {
+      out.push(k);
+      seen.add(k);
+    }
+  }
+  for (const lb of project.labels) {
+    const k = `label:${lb.id}`;
+    if (!seen.has(k)) {
+      out.push(k);
+      seen.add(k);
+    }
+  }
+  return out;
 }
 
 export interface PendingLandmarkPick {
@@ -97,6 +131,8 @@ export interface AppState {
   updateLabelAnimation: (id: string, patch: Partial<AnimatedLabel['animation']>) => void;
   removeLabel: (id: string) => void;
   moveLabelOrder: (id: string, direction: 'up' | 'down') => void;
+  /** Unified move up/down mixing lots and labels freely ("lot:<id>" | "label:<id>") */
+  moveTimelineItem: (key: string, direction: 'up' | 'down') => void;
 
   // Alignment & Nudge
   setPendingLandmark: (pt: PendingLandmarkPick | null) => void;
@@ -315,6 +351,53 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         project: { ...s.project, labels: nextLabels },
+      };
+    }),
+  moveTimelineItem: (key, direction) =>
+    set((s) => {
+      const fullOrder = getUnifiedTimelineOrder(s.project);
+      // Filter to visible timeline entries so hidden lots don't act as invisible speedbumps
+      const visibleLotIds = new Set(s.project.lots.filter((l) => l.visible).map((l) => l.id));
+      const isVisibleKey = (k: string) =>
+        k.startsWith('label:') || (k.startsWith('lot:') && visibleLotIds.has(k.slice(4)));
+
+      const idx = fullOrder.indexOf(key);
+      if (idx < 0) return s;
+      const step = direction === 'up' ? -1 : 1;
+      let target = idx + step;
+      while (target >= 0 && target < fullOrder.length && !isVisibleKey(fullOrder[target])) {
+        target += step;
+      }
+      if (target < 0 || target >= fullOrder.length) return s;
+
+      const nextOrder = [...fullOrder];
+      const [moved] = nextOrder.splice(idx, 1);
+      nextOrder.splice(target, 0, moved);
+
+      // Keep lots & labels arrays in the exact relative order of nextOrder so 3D draw order matches!
+      const lotMap = new Map(s.project.lots.map((l) => [l.id, l]));
+      const labelMap = new Map(s.project.labels.map((lb) => [lb.id, lb]));
+      const nextLots: LotFeature[] = [];
+      const nextLabels: AnimatedLabel[] = [];
+      for (const k of nextOrder) {
+        if (k.startsWith('lot:')) {
+          const item = lotMap.get(k.slice(4));
+          if (item) nextLots.push(item);
+        } else if (k.startsWith('label:')) {
+          const item = labelMap.get(k.slice(6));
+          if (item) nextLabels.push(item);
+        }
+      }
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: {
+          ...s.project,
+          lots: nextLots,
+          labels: nextLabels,
+          timelineOrder: nextOrder,
+        },
       };
     }),
 

@@ -75,10 +75,13 @@ export const VideoViewport: React.FC = () => {
     seekNonce,
     isPlaying,
     pendingLandmark,
+    inspectorTab,
+    selectedLabelId,
     setIsPlaying,
     addLandmark,
     updateLandmark,
     updateManualNudge,
+    updateLabel,
     setTerrainGrid,
     pushUndoSnapshot,
     setPendingLandmark,
@@ -107,13 +110,18 @@ export const VideoViewport: React.FC = () => {
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const [projectedPins, setProjectedPins] = useState<ProjectedPin[]>([]);
   const lotDragRef = useRef<{
+    target: 'lot' | 'label';
+    labelId?: string;
     startX: number;
     startY: number;
     startOffset: [number, number, number];
     startRot: [number, number, number];
+    startLabelYaw?: number;
     startScale: number;
     camRight: THREE.Vector3;
     camUp: THREE.Vector3;
+    invWorldQuat: THREE.Quaternion;
+    worldScale: number;
     metersPerPxX: number;
     metersPerPxY: number;
   } | null>(null);
@@ -454,7 +462,12 @@ export const VideoViewport: React.FC = () => {
     setDraggingPinId(null);
   };
 
-  // Direct 1-to-1 mouse drag to reposition the entire 3D Lot directly on the mountainside
+  const selectedLabel =
+    project.labels.find((lb) => lb.id === selectedLabelId) ?? null;
+  const isMovingLabel = moveLotMode && inspectorTab === 'labels' && selectedLabel !== null;
+
+  // Direct 1-to-1 mouse drag to reposition either the selected Label (when in Labels tab)
+  // OR the entire 3D Lot (when in Lots/Align tab) directly in the viewport!
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!moveLotMode || pendingLandmark || draggingPinId || !track || !sceneRef.current) return;
     const stage = stageRef.current;
@@ -462,6 +475,42 @@ export const VideoViewport: React.FC = () => {
     const rect = stage.getBoundingClientRect();
     const gs = sceneRef.current;
     pushUndoSnapshot();
+
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(gs.camera.quaternion).normalize();
+    const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(gs.camera.quaternion).normalize();
+    const invWorldQuat = gs.worldGroup.quaternion.clone().invert();
+    const worldScale = Math.max(0.05, gs.worldGroup.scale.x);
+    const intr = track.intrinsics;
+
+    if (isMovingLabel && selectedLabel) {
+      const labelWorldPos = new THREE.Vector3(
+        selectedLabel.anchorEnu[0] + selectedLabel.offsetEnu[0],
+        selectedLabel.anchorEnu[1] + selectedLabel.offsetEnu[1],
+        selectedLabel.anchorEnu[2] + selectedLabel.offsetEnu[2] + 1.5
+      ).applyMatrix4(gs.worldGroup.matrixWorld);
+      const depth = Math.max(10, gs.camera.position.distanceTo(labelWorldPos));
+      const metersPerPxX = ((intr.width / intr.fx) * depth) / Math.max(1, rect.width);
+      const metersPerPxY = ((intr.height / intr.fy) * depth) / Math.max(1, rect.height);
+
+      e.currentTarget.setPointerCapture(e.pointerId);
+      lotDragRef.current = {
+        target: 'label',
+        labelId: selectedLabel.id,
+        startX: e.clientX,
+        startY: e.clientY,
+        startOffset: [...selectedLabel.offsetEnu],
+        startRot: [0, 0, 0],
+        startLabelYaw: selectedLabel.rotationDeg,
+        startScale: selectedLabel.scale,
+        camRight,
+        camUp,
+        invWorldQuat,
+        worldScale,
+        metersPerPxX,
+        metersPerPxY,
+      };
+      return;
+    }
 
     // Determine lot centroid depth from camera for exact 1-to-1 screen-space gliding
     const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
@@ -474,15 +523,12 @@ export const VideoViewport: React.FC = () => {
       : new THREE.Vector3(0, 0, 0);
 
     const depth = Math.max(20, gs.camera.position.distanceTo(centroid));
-    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(gs.camera.quaternion).normalize();
-    const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(gs.camera.quaternion).normalize();
-
-    const intr = track.intrinsics;
     const metersPerPxX = ((intr.width / intr.fx) * depth) / Math.max(1, rect.width);
     const metersPerPxY = ((intr.height / intr.fy) * depth) / Math.max(1, rect.height);
 
     e.currentTarget.setPointerCapture(e.pointerId);
     lotDragRef.current = {
+      target: 'lot',
       startX: e.clientX,
       startY: e.clientY,
       startOffset: [...track.manualNudge.offsetEnu],
@@ -490,6 +536,8 @@ export const VideoViewport: React.FC = () => {
       startScale: track.manualNudge.scale,
       camRight,
       camUp,
+      invWorldQuat,
+      worldScale,
       metersPerPxX,
       metersPerPxY,
     };
@@ -500,6 +548,34 @@ export const VideoViewport: React.FC = () => {
     if (!drag) return;
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
+
+    if (drag.target === 'label' && drag.labelId) {
+      if (e.shiftKey) {
+        const nextScale = Math.max(0.3, Math.min(3.5, drag.startScale * (1 + dx * 0.004)));
+        updateLabel(drag.labelId, { scale: nextScale });
+        return;
+      }
+      if (e.altKey) {
+        const nextYaw = (((drag.startLabelYaw ?? 0) + dx * 0.4 + 180) % 360 + 360) % 360 - 180;
+        updateLabel(drag.labelId, { rotationDeg: Math.round(nextYaw) });
+        return;
+      }
+      const moveRight = dx * drag.metersPerPxX;
+      const moveUp = -dy * drag.metersPerPxY;
+      const deltaWorld = new THREE.Vector3()
+        .addScaledVector(drag.camRight, moveRight)
+        .addScaledVector(drag.camUp, moveUp);
+      const deltaLocal = deltaWorld.applyQuaternion(drag.invWorldQuat).divideScalar(drag.worldScale);
+
+      updateLabel(drag.labelId, {
+        offsetEnu: [
+          drag.startOffset[0] + deltaLocal.x,
+          drag.startOffset[1] + deltaLocal.y,
+          drag.startOffset[2] + deltaLocal.z,
+        ],
+      });
+      return;
+    }
 
     if (e.shiftKey) {
       // Shift + Drag scales the 3D lot smoothly
@@ -575,13 +651,19 @@ export const VideoViewport: React.FC = () => {
             onClick={() => setMoveLotMode((v) => !v)}
             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition disabled:opacity-40 ${
               moveLotMode
-                ? 'bg-red-600 border-red-400 text-white font-semibold'
+                ? isMovingLabel
+                  ? 'bg-indigo-600 border-indigo-400 text-white font-semibold'
+                  : 'bg-red-600 border-red-400 text-white font-semibold'
                 : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
             }`}
-            title="Grab & drag the red 3D lot directly on screen (Shift+Drag = Scale, Alt+Drag = Rotate Yaw)"
+            title={
+              isMovingLabel
+                ? `Drag directly in the viewport to move label "${selectedLabel?.text}" (Shift+Drag = Scale, Alt+Drag = Spin Cardinal Facing)`
+                : 'Grab & drag the red 3D lot directly on screen (Shift+Drag = Scale, Alt+Drag = Rotate Yaw)'
+            }
           >
             <Move className="w-3 h-3" />
-            Move Lot
+            {isMovingLabel ? 'Move Label' : 'Move Lot'}
           </button>
           <button
             disabled={!project.originWgs84}

@@ -8,7 +8,7 @@ import {
   Play,
   Scissors,
 } from 'lucide-react';
-import { useProjectStore } from '../store/projectStore';
+import { getUnifiedTimelineOrder, useProjectStore } from '../store/projectStore';
 
 function formatTimecode(frame: number, fps: number): string {
   const safeFps = fps || 29.97;
@@ -58,8 +58,7 @@ export const TimelineBar: React.FC = () => {
     setInspectorTab,
     updateLotAnimation,
     updateLabelAnimation,
-    moveLotOrder,
-    moveLabelOrder,
+    moveTimelineItem,
     pushUndoSnapshot,
   } = useProjectStore();
 
@@ -172,7 +171,14 @@ export const TimelineBar: React.FC = () => {
     setDrag(null);
   };
 
-  const visibleLots = project.lots.filter((l) => l.visible);
+  const lotMap = new Map(project.lots.map((l) => [l.id, l]));
+  const labelMap = new Map(project.labels.map((lb) => [lb.id, lb]));
+  const unifiedItems = getUnifiedTimelineOrder(project).filter((key) => {
+    if (key.startsWith('lot:')) {
+      return Boolean(lotMap.get(key.slice(4))?.visible);
+    }
+    return key.startsWith('label:') && labelMap.has(key.slice(6));
+  });
   const playheadPct = toPct(currentFrame);
   const workInPct = toPct(trimStartFrame);
   const workOutPct = toPct(trimEndFrame);
@@ -319,236 +325,244 @@ export const TimelineBar: React.FC = () => {
           </div>
         </div>
 
-        {/* Scrollable Track Rows (Red = Lots, Blue = Labels) with Up/Down Stacking Buttons */}
+        {/* Unified Scrollable Track Rows (Lots & Labels freely interleaved!) */}
         <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-1.5">
-          {visibleLots.map((lot, vIdx) => {
-            const leftPct = toPct(lot.animation.inFrame);
-            const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
-            const isSelected = inspectorTab === 'lots' && selectedLotId === lot.id;
-            return (
-              <div key={lot.id} className="flex items-center gap-2">
-                {/* Up / Down Stacking Controls */}
-                <div className="w-11 shrink-0 flex items-center justify-center gap-0.5">
-                  <button
-                    disabled={vIdx === 0}
-                    onClick={() => moveLotOrder(lot.id, 'up')}
-                    title="Move overlay up (draws on top)"
-                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
-                  >
-                    <ChevronUp className="w-3 h-3" />
-                  </button>
-                  <button
-                    disabled={vIdx === visibleLots.length - 1}
-                    onClick={() => moveLotOrder(lot.id, 'down')}
-                    title="Move overlay down (draws behind)"
-                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
-                  >
-                    <ChevronDown className="w-3 h-3" />
-                  </button>
-                </div>
+          {unifiedItems.map((itemKey, idx) => {
+            const isLot = itemKey.startsWith('lot:');
+            const lot = isLot ? lotMap.get(itemKey.slice(4)) : undefined;
+            const lb = !isLot ? labelMap.get(itemKey.slice(6)) : undefined;
 
-                {/* Track Lane */}
-                <div
-                  className={`relative flex-1 h-6 rounded overflow-hidden border transition ${
-                    isSelected
-                      ? 'bg-[#212735] border-amber-400/70'
-                      : 'bg-[#171b24] border-slate-800/80'
-                  }`}
-                >
-                  <div
-                    style={{
-                      left: `${leftPct}%`,
-                      width: `${widthPct}%`,
-                      backgroundColor: lot.style.fillColor,
-                    }}
-                    title={`${lot.name} (F${lot.animation.inFrame}–F${lot.animation.outFrame}) — Click to select, drag middle to move, drag edges to trim In/Out`}
-                    className={`absolute inset-y-0.5 rounded flex items-center transition-all shadow ${
-                      isSelected
-                        ? 'opacity-100 ring-2 ring-white shadow-white/25'
-                        : 'opacity-80 hover:opacity-95'
-                    }`}
-                  >
-                    {/* Left IN Handle */}
-                    <div
-                      onPointerDown={(e) =>
-                        beginDrag(e, {
-                          kind: 'lot',
-                          id: lot.id,
-                          edge: 'in',
-                          startX: e.clientX,
-                          origIn: lot.animation.inFrame,
-                          origOut: lot.animation.outFrame,
-                        })
-                      }
-                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-l shrink-0 flex items-center justify-center"
+            if (lot) {
+              const leftPct = toPct(lot.animation.inFrame);
+              const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
+              const isSelected = inspectorTab === 'lots' && selectedLotId === lot.id;
+              return (
+                <div key={itemKey} className="flex items-center gap-2">
+                  {/* Up / Down Stacking Controls (mixes Lots & Labels freely!) */}
+                  <div className="w-11 shrink-0 flex items-center justify-center gap-0.5">
+                    <button
+                      disabled={idx === 0}
+                      onClick={() => moveTimelineItem(itemKey, 'up')}
+                      title="Move overlay up"
+                      className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
                     >
-                      <div className="w-0.5 h-3 bg-black/50 rounded" />
-                    </div>
-
-                    {/* Draggable Middle Body */}
-                    <div
-                      onPointerDown={(e) =>
-                        beginDrag(e, {
-                          kind: 'lot',
-                          id: lot.id,
-                          edge: 'move',
-                          startX: e.clientX,
-                          origIn: lot.animation.inFrame,
-                          origOut: lot.animation.outFrame,
-                        })
-                      }
-                      className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
+                      <ChevronUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      disabled={idx === unifiedItems.length - 1}
+                      onClick={() => moveTimelineItem(itemKey, 'down')}
+                      title="Move overlay down"
+                      className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
                     >
-                      <span className="truncate flex items-center gap-1">
-                        {isSelected && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
-                        )}
-                        {lot.name}
-                      </span>
-                      <span className="font-mono text-[9px] opacity-85 ml-2 shrink-0">
-                        F{lot.animation.inFrame}–{lot.animation.outFrame}
-                      </span>
-                    </div>
-
-                    {/* Right OUT Handle */}
-                    <div
-                      onPointerDown={(e) =>
-                        beginDrag(e, {
-                          kind: 'lot',
-                          id: lot.id,
-                          edge: 'out',
-                          startX: e.clientX,
-                          origIn: lot.animation.inFrame,
-                          origOut: lot.animation.outFrame,
-                        })
-                      }
-                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-r shrink-0 flex items-center justify-center"
-                    >
-                      <div className="w-0.5 h-3 bg-black/50 rounded" />
-                    </div>
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
                   </div>
 
-                  {/* Per-Row Playhead Marker */}
+                  {/* Track Lane */}
                   <div
-                    style={{ left: `${playheadPct}%` }}
-                    className="absolute inset-y-0 w-0.5 bg-red-500/85 pointer-events-none z-20"
-                  />
-                </div>
-              </div>
-            );
-          })}
-
-          {project.labels.map((lb, lIdx) => {
-            const leftPct = toPct(lb.animation.inFrame);
-            const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
-            const isSelected = selectedLabelId === lb.id;
-            return (
-              <div key={lb.id} className="flex items-center gap-2">
-                {/* Up / Down Stacking Controls */}
-                <div className="w-11 shrink-0 flex items-center justify-center gap-0.5">
-                  <button
-                    disabled={lIdx === 0}
-                    onClick={() => moveLabelOrder(lb.id, 'up')}
-                    title="Move label up (draws on top)"
-                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
-                  >
-                    <ChevronUp className="w-3 h-3" />
-                  </button>
-                  <button
-                    disabled={lIdx === project.labels.length - 1}
-                    onClick={() => moveLabelOrder(lb.id, 'down')}
-                    title="Move label down (draws behind)"
-                    className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
-                  >
-                    <ChevronDown className="w-3 h-3" />
-                  </button>
-                </div>
-
-                {/* Track Lane */}
-                <div
-                  className={`relative flex-1 h-6 rounded overflow-hidden border transition ${
-                    isSelected
-                      ? 'bg-[#212735] border-amber-400/70'
-                      : 'bg-[#171b24] border-slate-800/80'
-                  }`}
-                >
-                  <div
-                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                    title={`Label "${lb.text}" (F${lb.animation.inFrame}–F${lb.animation.outFrame}) — Click to select, drag middle to move, drag edges to trim In/Out`}
-                    className={`absolute inset-y-0.5 rounded flex items-center transition-all shadow ${
+                    className={`relative flex-1 h-6 rounded overflow-hidden border transition ${
                       isSelected
-                        ? 'bg-indigo-500 ring-2 ring-amber-300 opacity-100'
-                        : 'bg-indigo-600/75 hover:bg-indigo-500/90 opacity-90'
+                        ? 'bg-[#212735] border-amber-400/70'
+                        : 'bg-[#171b24] border-slate-800/80'
                     }`}
                   >
-                    {/* Left IN Handle */}
                     <div
-                      onPointerDown={(e) =>
-                        beginDrag(e, {
-                          kind: 'label',
-                          id: lb.id,
-                          edge: 'in',
-                          startX: e.clientX,
-                          origIn: lb.animation.inFrame,
-                          origOut: lb.animation.outFrame,
-                        })
-                      }
-                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-l shrink-0 flex items-center justify-center"
+                      style={{
+                        left: `${leftPct}%`,
+                        width: `${widthPct}%`,
+                        backgroundColor: lot.style.fillColor,
+                      }}
+                      title={`${lot.name} (F${lot.animation.inFrame}–F${lot.animation.outFrame}) — Click to select, drag middle to move, drag edges to trim In/Out`}
+                      className={`absolute inset-y-0.5 rounded flex items-center transition-all shadow ${
+                        isSelected
+                          ? 'opacity-100 ring-2 ring-white shadow-white/25'
+                          : 'opacity-80 hover:opacity-95'
+                      }`}
                     >
-                      <div className="w-0.5 h-3 bg-black/50 rounded" />
+                      {/* Left IN Handle */}
+                      <div
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: 'lot',
+                            id: lot.id,
+                            edge: 'in',
+                            startX: e.clientX,
+                            origIn: lot.animation.inFrame,
+                            origOut: lot.animation.outFrame,
+                          })
+                        }
+                        className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-l shrink-0 flex items-center justify-center"
+                      >
+                        <div className="w-0.5 h-3 bg-black/50 rounded" />
+                      </div>
+
+                      {/* Draggable Middle Body */}
+                      <div
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: 'lot',
+                            id: lot.id,
+                            edge: 'move',
+                            startX: e.clientX,
+                            origIn: lot.animation.inFrame,
+                            origOut: lot.animation.outFrame,
+                          })
+                        }
+                        className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
+                      >
+                        <span className="truncate flex items-center gap-1">
+                          {isSelected && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+                          )}
+                          {lot.name}
+                        </span>
+                        <span className="font-mono text-[9px] opacity-85 ml-2 shrink-0">
+                          F{lot.animation.inFrame}–{lot.animation.outFrame}
+                        </span>
+                      </div>
+
+                      {/* Right OUT Handle */}
+                      <div
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: 'lot',
+                            id: lot.id,
+                            edge: 'out',
+                            startX: e.clientX,
+                            origIn: lot.animation.inFrame,
+                            origOut: lot.animation.outFrame,
+                          })
+                        }
+                        className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-r shrink-0 flex items-center justify-center"
+                      >
+                        <div className="w-0.5 h-3 bg-black/50 rounded" />
+                      </div>
                     </div>
 
-                    {/* Draggable Middle Body */}
+                    {/* Per-Row Playhead Marker */}
                     <div
-                      onPointerDown={(e) =>
-                        beginDrag(e, {
-                          kind: 'label',
-                          id: lb.id,
-                          edge: 'move',
-                          startX: e.clientX,
-                          origIn: lb.animation.inFrame,
-                          origOut: lb.animation.outFrame,
-                        })
-                      }
-                      className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
-                    >
-                      <span className="truncate flex items-center gap-1">
-                        {isSelected && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
-                        )}
-                        T: {lb.text}
-                      </span>
-                      <span className="font-mono text-[9px] opacity-85 ml-2 shrink-0">
-                        F{lb.animation.inFrame}–{lb.animation.outFrame}
-                      </span>
-                    </div>
+                      style={{ left: `${playheadPct}%` }}
+                      className="absolute inset-y-0 w-0.5 bg-red-500/85 pointer-events-none z-20"
+                    />
+                  </div>
+                </div>
+              );
+            }
 
-                    {/* Right OUT Handle */}
-                    <div
-                      onPointerDown={(e) =>
-                        beginDrag(e, {
-                          kind: 'label',
-                          id: lb.id,
-                          edge: 'out',
-                          startX: e.clientX,
-                          origIn: lb.animation.inFrame,
-                          origOut: lb.animation.outFrame,
-                        })
-                      }
-                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-r shrink-0 flex items-center justify-center"
+            if (lb) {
+              const leftPct = toPct(lb.animation.inFrame);
+              const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
+              const isSelected = inspectorTab === 'labels' && selectedLabelId === lb.id;
+              return (
+                <div key={itemKey} className="flex items-center gap-2">
+                  {/* Up / Down Stacking Controls (mixes Lots & Labels freely!) */}
+                  <div className="w-11 shrink-0 flex items-center justify-center gap-0.5">
+                    <button
+                      disabled={idx === 0}
+                      onClick={() => moveTimelineItem(itemKey, 'up')}
+                      title="Move label up"
+                      className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
                     >
-                      <div className="w-0.5 h-3 bg-black/50 rounded" />
-                    </div>
+                      <ChevronUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      disabled={idx === unifiedItems.length - 1}
+                      onClick={() => moveTimelineItem(itemKey, 'down')}
+                      title="Move label down"
+                      className="p-0.5 rounded bg-surface border border-border/80 hover:bg-slate-700 text-slate-300 disabled:opacity-25"
+                    >
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
                   </div>
 
-                  {/* Per-Row Playhead Marker */}
+                  {/* Track Lane */}
                   <div
-                    style={{ left: `${playheadPct}%` }}
-                    className="absolute inset-y-0 w-0.5 bg-red-500/85 pointer-events-none z-20"
-                  />
+                    className={`relative flex-1 h-6 rounded overflow-hidden border transition ${
+                      isSelected
+                        ? 'bg-[#212735] border-amber-400/70'
+                        : 'bg-[#171b24] border-slate-800/80'
+                    }`}
+                  >
+                    <div
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={`Label "${lb.text}" (F${lb.animation.inFrame}–F${lb.animation.outFrame}) — Click to select & drag in viewport, drag edges to trim In/Out`}
+                      className={`absolute inset-y-0.5 rounded flex items-center transition-all shadow ${
+                        isSelected
+                          ? 'bg-indigo-500 ring-2 ring-amber-300 opacity-100'
+                          : 'bg-indigo-600/75 hover:bg-indigo-500/90 opacity-90'
+                      }`}
+                    >
+                      {/* Left IN Handle */}
+                      <div
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: 'label',
+                            id: lb.id,
+                            edge: 'in',
+                            startX: e.clientX,
+                            origIn: lb.animation.inFrame,
+                            origOut: lb.animation.outFrame,
+                          })
+                        }
+                        className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-l shrink-0 flex items-center justify-center"
+                      >
+                        <div className="w-0.5 h-3 bg-black/50 rounded" />
+                      </div>
+
+                      {/* Draggable Middle Body */}
+                      <div
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: 'label',
+                            id: lb.id,
+                            edge: 'move',
+                            startX: e.clientX,
+                            origIn: lb.animation.inFrame,
+                            origOut: lb.animation.outFrame,
+                          })
+                        }
+                        className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
+                      >
+                        <span className="truncate flex items-center gap-1">
+                          {isSelected && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+                          )}
+                          T: {lb.text}
+                        </span>
+                        <span className="font-mono text-[9px] opacity-85 ml-2 shrink-0">
+                          F{lb.animation.inFrame}–{lb.animation.outFrame}
+                        </span>
+                      </div>
+
+                      {/* Right OUT Handle */}
+                      <div
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: 'label',
+                            id: lb.id,
+                            edge: 'out',
+                            startX: e.clientX,
+                            origIn: lb.animation.inFrame,
+                            origOut: lb.animation.outFrame,
+                          })
+                        }
+                        className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-r shrink-0 flex items-center justify-center"
+                      >
+                        <div className="w-0.5 h-3 bg-black/50 rounded" />
+                      </div>
+                    </div>
+
+                    {/* Per-Row Playhead Marker */}
+                    <div
+                      style={{ left: `${playheadPct}%` }}
+                      className="absolute inset-y-0 w-0.5 bg-red-500/85 pointer-events-none z-20"
+                    />
+                  </div>
                 </div>
-              </div>
-            );
+              );
+            }
+
+            return null;
           })}
         </div>
       </div>
