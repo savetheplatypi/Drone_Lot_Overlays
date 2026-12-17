@@ -30,12 +30,14 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => 
 
   const handleStartExport = async () => {
     if (!video || !window.lotDesktop) return;
-    const lotName = project.lots.find((l) => l.visible)?.name ?? 'Lot_Overlay';
-    const cleanName = lotName.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    // Derive exact source clip basename (e.g., "DJI_20261003083906_0197_D") so DaVinci Resolve
+    // overlays immediately match their source drone clip!
+    const rawFileName = video.path.split(/[\\/]/).pop() ?? 'Lot';
+    const sourceStem = rawFileName.replace(/\.[^.]+$/, '') || 'Lot';
     const ext = codec === 'preview_mp4' ? 'mp4' : codec === 'png_sequence' ? '' : 'mov';
     const outPath = await window.lotDesktop.saveExportDialog(
       codec,
-      ext ? `${cleanName}_Overlay.${ext}` : `${cleanName}_PNG`
+      ext ? `${sourceStem}_overlay.${ext}` : `${sourceStem}_overlay_PNG`
     );
     if (!outPath) return;
 

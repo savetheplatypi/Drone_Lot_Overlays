@@ -273,9 +273,13 @@ export class KmlLotLayer {
       const lineGeom = new LineGeometry();
       lineGeom.setPositions(borderCoords);
 
+      // Scale border pixel width proportionally to render height (baseline 540p viewport) so
+      // 4K (2160p) ProRes exports match the exact visual stroke thickness seen in the live preview!
+      const scaledLineWidth = Math.max(0.5, lot.style.strokeWidthPx * (viewportHeight / 540));
+
       const borderMat = new LineMaterial({
         color: new THREE.Color(lot.style.strokeColor).getHex(),
-        linewidth: lot.style.strokeWidthPx,
+        linewidth: scaledLineWidth,
         transparent: true,
         opacity: lot.style.strokeOpacity,
         dashed: lot.style.dashed,
@@ -346,7 +350,7 @@ export class KmlLotLayer {
       if (!visible) continue;
 
       entry.borderMat.resolution.set(viewportWidth, viewportHeight);
-      entry.borderMat.linewidth = lot.style.strokeWidthPx;
+      entry.borderMat.linewidth = Math.max(0.5, lot.style.strokeWidthPx * (viewportHeight / 540));
 
       if (anim.preset === 'border_draw') {
         const drawProgress = Math.min(1, factor * 1.35);

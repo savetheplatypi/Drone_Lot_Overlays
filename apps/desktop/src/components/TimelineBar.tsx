@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Pause, Play, Scissors } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Film, Pause, Play, Scissors } from 'lucide-react';
 import { getUnifiedTimelineOrder, useProjectStore } from '../store/projectStore';
 
 function formatTimecode(frame: number, fps: number): string {
@@ -281,12 +281,21 @@ export const TimelineBar: React.FC = () => {
           >
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
-          <span className="font-mono text-slate-200 ml-2">
+          <span className="font-mono text-slate-200 ml-2 shrink-0">
             {formatTimecode(currentFrame, fps)}{' '}
             <span className="text-slate-500">
               (F{currentFrame} / {maxFrame})
             </span>
           </span>
+          {video && (
+            <span
+              title={video.path}
+              className="ml-2 px-2 py-0.5 rounded bg-surface border border-border/80 text-[11px] font-mono text-slate-300 flex items-center gap-1.5 max-w-[280px] truncate"
+            >
+              <Film className="w-3 h-3 text-red-400 shrink-0" />
+              <span className="truncate">{video.path.split(/[\\/]/).pop()}</span>
+            </span>
+          )}
         </div>
 
         {/* Work Range Quick Buttons */}
