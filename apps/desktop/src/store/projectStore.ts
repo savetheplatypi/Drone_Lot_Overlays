@@ -94,6 +94,8 @@ export interface AppState {
   trimEndFrame: number;
   selectedLotId: string | null;
   selectedLabelId: string | null;
+  /** Which timeline target I/O keyboard shortcuts trim: 'work_range' | 'lot' | 'label' */
+  timelineFocus: 'work_range' | 'lot' | 'label';
   /** When set, the next click on the video viewport completes this satellite<->video landmark pair */
   pendingLandmark: PendingLandmarkPick | null;
   /** Right-hand sidebar active tab */
@@ -107,6 +109,8 @@ export interface AppState {
 
   // Actions
   setProject: (proj: LotProject, filePath?: string | null) => void;
+  setProjectFilePath: (filePath: string | null) => void;
+  setTimelineFocus: (focus: 'work_range' | 'lot' | 'label') => void;
   setSourceVideo: (meta: SourceVideoMeta, proxyPath?: string | null) => void;
   setProxyVideoPath: (proxyPath: string | null) => void;
   setProxyLoading: (loading: boolean) => void;
@@ -186,6 +190,7 @@ export const useProjectStore = create<AppState>((set) => ({
   trimEndFrame: 300,
   selectedLotId: null,
   selectedLabelId: null,
+  timelineFocus: 'work_range',
   pendingLandmark: null,
   pinAutoSolveNonce: 0,
   inspectorTab: 'align',
@@ -194,18 +199,31 @@ export const useProjectStore = create<AppState>((set) => ({
   terrainGrid: null,
 
   setProject: (proj, filePath = null) =>
-    set({
-      project: proj,
-      undoStack: [],
-      redoStack: [],
-      projectFilePath: filePath,
-      currentFrame: 0,
-      isPlaying: false,
-      trimStartFrame: 0,
-      trimEndFrame: proj.sourceVideo ? Math.max(1, proj.sourceVideo.frameCount - 1) : 300,
-      selectedLotId: proj.lots[0]?.id ?? null,
-      selectedLabelId: proj.labels[0]?.id ?? null,
+    set((s) => {
+      const maxF = proj.sourceVideo ? Math.max(1, proj.sourceVideo.frameCount - 1) : 300;
+      const restoredFrame = Math.max(0, Math.min(maxF, Math.round(proj.savedFrame ?? 0)));
+      const restoredIn = Math.max(0, Math.min(maxF - 1, Math.round(proj.savedTrimStartFrame ?? 0)));
+      const restoredOut = Math.max(
+        restoredIn + 1,
+        Math.min(maxF, Math.round(proj.savedTrimEndFrame ?? maxF))
+      );
+      return {
+        project: proj,
+        undoStack: [],
+        redoStack: [],
+        projectFilePath: filePath,
+        currentFrame: restoredFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: restoredIn,
+        trimEndFrame: restoredOut,
+        selectedLotId: proj.lots[0]?.id ?? null,
+        selectedLabelId: proj.labels[0]?.id ?? null,
+        timelineFocus: 'work_range',
+      };
     }),
+  setProjectFilePath: (filePath) => set({ projectFilePath: filePath }),
+  setTimelineFocus: (focus) => set({ timelineFocus: focus }),
 
   setSourceVideo: (meta, proxyPath = null) =>
     set((s) => {
@@ -272,10 +290,21 @@ export const useProjectStore = create<AppState>((set) => ({
   setIsPlaying: (playing) => set({ isPlaying: playing }),
   setTrimRange: (start, end) =>
     set({ trimStartFrame: Math.max(0, Math.round(start)), trimEndFrame: Math.max(1, Math.round(end)) }),
-  setInspectorTab: (tab) => set({ inspectorTab: tab }),
+  setInspectorTab: (tab) =>
+    set((s) => ({
+      inspectorTab: tab,
+      timelineFocus:
+        tab === 'align'
+          ? 'work_range'
+          : tab === 'lots' && s.selectedLotId
+            ? 'lot'
+            : tab === 'labels' && s.selectedLabelId
+              ? 'label'
+              : s.timelineFocus,
+    })),
   setTrackProgress: (p) => set({ trackProgress: p }),
 
-  selectLot: (id) => set({ selectedLotId: id }),
+  selectLot: (id) => set({ selectedLotId: id, timelineFocus: id ? 'lot' : 'work_range' }),
   updateLot: (id, patch) =>
     set((s) => ({
       project: {
@@ -322,7 +351,7 @@ export const useProjectStore = create<AppState>((set) => ({
       };
     }),
 
-  selectLabel: (id) => set({ selectedLabelId: id }),
+  selectLabel: (id) => set({ selectedLabelId: id, timelineFocus: id ? 'label' : 'work_range' }),
   addLabel: (label) =>
     set((s) => {
       const nextOrder = getUnifiedTimelineOrder(s.project);
@@ -331,6 +360,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLabelId: label.id,
+        timelineFocus: 'label',
         project: {
           ...s.project,
           labels: [...s.project.labels, label],
@@ -366,6 +396,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLabelId: newId,
+        timelineFocus: 'label',
         project: {
           ...s.project,
           labels: nextLabels,

@@ -38,12 +38,14 @@ export const TimelineBar: React.FC = () => {
     selectedLotId,
     selectedLabelId,
     inspectorTab,
+    timelineFocus,
     setCurrentFrame,
     setIsPlaying,
     setTrimRange,
     selectLot,
     selectLabel,
     setInspectorTab,
+    setTimelineFocus,
     updateLotAnimation,
     updateLabelAnimation,
     reorderTimelineItem,
@@ -139,6 +141,8 @@ export const TimelineBar: React.FC = () => {
     if (action.kind === 'playhead') {
       setIsPlaying(false);
       setCurrentFrame(clientXToFrame(e.clientX));
+    } else if (action.kind === 'work_in' || action.kind === 'work_out') {
+      setTimelineFocus('work_range');
     }
   };
 
@@ -299,7 +303,15 @@ export const TimelineBar: React.FC = () => {
         </div>
 
         {/* Work Range Quick Buttons */}
-        <div className="flex items-center gap-2 text-[11px]">
+        <div
+          onClick={() => setTimelineFocus('work_range')}
+          className={`flex items-center gap-2 text-[11px] px-2 py-0.5 rounded cursor-pointer transition ${
+            timelineFocus === 'work_range'
+              ? 'bg-amber-500/15 ring-1 ring-amber-400/50'
+              : 'hover:bg-slate-800/60'
+          }`}
+          title="Click to target Work Range with I / O keys (Shift+I / Shift+O always trims Work Range)"
+        >
           <Scissors className="w-3.5 h-3.5 text-amber-400" />
           <span className="text-slate-400">Work Range:</span>
           <button
@@ -326,11 +338,14 @@ export const TimelineBar: React.FC = () => {
 
       {/* Full-Width Interactive Ruler + Direct Drag-to-Reorder Overlay Tracks */}
       <div className="flex-1 min-h-0 px-3 py-2 flex flex-col gap-1.5 overflow-hidden">
-        {/* Interactive Playbar & Work Range Ruler */}
+          {/* Interactive Playbar & Work Range Ruler */}
         <div
           ref={tracksAreaRef}
           onPointerDown={(e) => beginDrag(e, { kind: 'playhead' })}
-          className="relative h-7 rounded bg-[#1a1f29] border border-slate-700/80 cursor-pointer overflow-visible shrink-0"
+          onDoubleClick={() => setTimelineFocus('work_range')}
+          className={`relative h-7 rounded bg-[#1a1f29] border cursor-pointer overflow-visible shrink-0 ${
+            timelineFocus === 'work_range' ? 'border-amber-400/70' : 'border-slate-700/80'
+          }`}
         >
           {/* Dimmed Out-Of-Work-Range Regions */}
           <div

@@ -185,5 +185,9 @@ export interface LotProject {
   kmlPoints?: KmlPointFeature[];
   /** Unified top-to-bottom timeline stacking order mixing lots & labels ("lot:<id>" | "label:<id>") */
   timelineOrder?: string[];
+  /** Saved playhead frame & work range so reopening a project resumes at the exact same spot */
+  savedFrame?: number;
+  savedTrimStartFrame?: number;
+  savedTrimEndFrame?: number;
   mapSettings: MapProviderSettings;
 }

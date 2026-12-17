@@ -46,6 +46,7 @@ export const App: React.FC = () => {
     inspectorTab,
     trackProgress,
     setProject,
+    setProjectFilePath,
     setSourceVideo,
     setProxyVideoPath,
     setProxyLoading,
@@ -142,6 +143,77 @@ export const App: React.FC = () => {
             ? Math.min(maxF, st.currentFrame + step)
             : Math.max(0, st.currentFrame - step);
         st.setCurrentFrame(nextF, true);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSaveProjectRef.current();
+        return;
+      }
+
+      // Context-aware I / O keys: trims active Label, active Lot, or Work Range!
+      // (Shift+I / Shift+O always trims Work Range regardless of selection)
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === 'i' || e.key.toLowerCase() === 'o')
+      ) {
+        const st = useProjectStore.getState();
+        if (!st.project.sourceVideo) return;
+        e.preventDefault();
+        const isIn = e.key.toLowerCase() === 'i';
+        const f = st.currentFrame;
+        const maxF = Math.max(1, st.project.sourceVideo.frameCount - 1);
+
+        const activeLabel =
+          !e.shiftKey && st.timelineFocus === 'label' && st.selectedLabelId
+            ? st.project.labels.find((lb) => lb.id === st.selectedLabelId) ?? null
+            : null;
+        const activeLot =
+          !e.shiftKey && st.timelineFocus === 'lot' && st.selectedLotId
+            ? st.project.lots.find((l) => l.id === st.selectedLotId) ?? null
+            : null;
+
+        if (activeLabel) {
+          st.pushUndoSnapshot();
+          if (isIn) {
+            const nextIn = Math.max(0, Math.min(activeLabel.animation.outFrame - 2, f));
+            st.updateLabelAnimation(activeLabel.id, { inFrame: nextIn });
+            setStatusBanner(`Label "${activeLabel.text}" In -> F${nextIn}`);
+          } else {
+            const nextOut = Math.min(maxF, Math.max(activeLabel.animation.inFrame + 2, f));
+            st.updateLabelAnimation(activeLabel.id, { outFrame: nextOut });
+            setStatusBanner(`Label "${activeLabel.text}" Out -> F${nextOut}`);
+          }
+          return;
+        }
+
+        if (activeLot) {
+          st.pushUndoSnapshot();
+          if (isIn) {
+            const nextIn = Math.max(0, Math.min(activeLot.animation.outFrame - 2, f));
+            st.updateLotAnimation(activeLot.id, { inFrame: nextIn });
+            setStatusBanner(`${activeLot.name} In -> F${nextIn}`);
+          } else {
+            const nextOut = Math.min(maxF, Math.max(activeLot.animation.inFrame + 2, f));
+            st.updateLotAnimation(activeLot.id, { outFrame: nextOut });
+            setStatusBanner(`${activeLot.name} Out -> F${nextOut}`);
+          }
+          return;
+        }
+
+        // Default / Shift+I/O: trim Work Range
+        if (isIn) {
+          const nextIn = Math.max(0, Math.min(st.trimEndFrame - 2, f));
+          st.setTrimRange(nextIn, st.trimEndFrame);
+          setStatusBanner(`Work Range In -> F${nextIn}`);
+        } else {
+          const nextOut = Math.min(maxF, Math.max(st.trimStartFrame + 2, f));
+          st.setTrimRange(st.trimStartFrame, nextOut);
+          setStatusBanner(`Work Range Out -> F${nextOut}`);
+        }
         return;
       }
 
@@ -456,12 +528,22 @@ export const App: React.FC = () => {
 
   const handleSaveProject = async () => {
     if (!window.lotDesktop) return;
-    const target = projectFilePath || (await window.lotDesktop.saveProjectDialog(`${project.name}.lotproj`));
+    const st = useProjectStore.getState();
+    const target =
+      st.projectFilePath || (await window.lotDesktop.saveProjectDialog(`${st.project.name}.lotproj`));
     if (!target) return;
-    await window.lotDesktop.writeJsonFile(target, project);
-    setProject(project, target);
-    setStatusBanner(`Project saved to ${target}`);
+    const payload: LotProject = {
+      ...st.project,
+      savedFrame: st.currentFrame,
+      savedTrimStartFrame: st.trimStartFrame,
+      savedTrimEndFrame: st.trimEndFrame,
+    };
+    await window.lotDesktop.writeJsonFile(target, payload);
+    setProjectFilePath(target);
+    setStatusBanner(`Project saved to ${target} (at F${st.currentFrame})`);
   };
+  const handleSaveProjectRef = React.useRef(handleSaveProject);
+  handleSaveProjectRef.current = handleSaveProject;
 
   const handleOpenProject = async () => {
     if (!window.lotDesktop) return;

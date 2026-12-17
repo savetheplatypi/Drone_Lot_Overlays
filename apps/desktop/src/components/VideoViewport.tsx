@@ -821,6 +821,13 @@ export const VideoViewport: React.FC = () => {
                 muted
                 playsInline
                 preload="auto"
+                onLoadedMetadata={(e) => {
+                  const st = useProjectStore.getState();
+                  const vMeta = st.project.sourceVideo;
+                  if (vMeta && st.currentFrame > 0) {
+                    e.currentTarget.currentTime = st.currentFrame / vMeta.fps;
+                  }
+                }}
                 className={`absolute inset-0 w-full h-full object-contain pointer-events-none ${
                   checkerboardAlpha ? 'opacity-0' : 'opacity-100'
                 }`}
