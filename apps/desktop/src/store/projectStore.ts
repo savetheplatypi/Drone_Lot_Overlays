@@ -141,6 +141,8 @@ export interface AppState {
   moveLabelOrder: (id: string, direction: 'up' | 'down') => void;
   /** Unified move up/down mixing lots and labels freely ("lot:<id>" | "label:<id>") */
   moveTimelineItem: (key: string, direction: 'up' | 'down') => void;
+  /** Reorder a timeline item directly to a target visible index (for drag-and-drop stacking) */
+  reorderTimelineItem: (key: string, targetVisibleIndex: number) => void;
 
   // Alignment & Nudge
   setPendingLandmark: (pt: PendingLandmarkPick | null) => void;
@@ -218,7 +220,10 @@ export const useProjectStore = create<AppState>((set) => ({
         currentFrame: 0,
         isPlaying: false,
         trimStartFrame: 0,
-        trimEndFrame: Math.min(last, Math.round(meta.fps * 15)), // Default 15s segment for snappy tracking
+        trimEndFrame:
+          meta.hasEmbeddedDjiTelemetry || meta.srtTelemetryPath
+            ? last
+            : Math.min(last, Math.round(meta.fps * 15)),
         project: {
           ...s.project,
           sourceVideo: meta,
@@ -431,6 +436,52 @@ export const useProjectStore = create<AppState>((set) => ({
       nextOrder.splice(target, 0, moved);
 
       // Keep lots & labels arrays in the exact relative order of nextOrder so 3D draw order matches!
+      const lotMap = new Map(s.project.lots.map((l) => [l.id, l]));
+      const labelMap = new Map(s.project.labels.map((lb) => [lb.id, lb]));
+      const nextLots: LotFeature[] = [];
+      const nextLabels: AnimatedLabel[] = [];
+      for (const k of nextOrder) {
+        if (k.startsWith('lot:')) {
+          const item = lotMap.get(k.slice(4));
+          if (item) nextLots.push(item);
+        } else if (k.startsWith('label:')) {
+          const item = labelMap.get(k.slice(6));
+          if (item) nextLabels.push(item);
+        }
+      }
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: {
+          ...s.project,
+          lots: nextLots,
+          labels: nextLabels,
+          timelineOrder: nextOrder,
+        },
+      };
+    }),
+  reorderTimelineItem: (key, targetVisibleIndex) =>
+    set((s) => {
+      const fullOrder = getUnifiedTimelineOrder(s.project);
+      const visibleLotIds = new Set(s.project.lots.filter((l) => l.visible).map((l) => l.id));
+      const isVisibleKey = (k: string) =>
+        k.startsWith('label:') || (k.startsWith('lot:') && visibleLotIds.has(k.slice(4)));
+
+      const visibleKeys = fullOrder.filter(isVisibleKey);
+      const fromVisIdx = visibleKeys.indexOf(key);
+      if (fromVisIdx < 0) return s;
+      const clampedTarget = Math.max(0, Math.min(visibleKeys.length - 1, targetVisibleIndex));
+      if (clampedTarget === fromVisIdx) return s;
+
+      // Reorder within visible keys, then re-merge with any hidden lots
+      const reorderedVis = [...visibleKeys];
+      const [moved] = reorderedVis.splice(fromVisIdx, 1);
+      reorderedVis.splice(clampedTarget, 0, moved);
+
+      let visCursor = 0;
+      const nextOrder = fullOrder.map((k) => (isVisibleKey(k) ? reorderedVis[visCursor++] : k));
+
       const lotMap = new Map(s.project.lots.map((l) => [l.id, l]));
       const labelMap = new Map(s.project.labels.map((lb) => [lb.id, lb]));
       const nextLots: LotFeature[] = [];

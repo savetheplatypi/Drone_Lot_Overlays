@@ -12,6 +12,7 @@ interface ExportDialogProps {
 export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => {
   const { project, terrainGrid, trimStartFrame, trimEndFrame } = useProjectStore();
   const [codec, setCodec] = useState<ExportCodecPreset>('prores_4444');
+  const [rangeMode, setRangeMode] = useState<'work_range' | 'full_clip'>('work_range');
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState(0);
   const [frameStatus, setFrameStatus] = useState('');
@@ -21,6 +22,11 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => 
 
   if (!open) return null;
   const video = project.sourceVideo;
+  const maxClipFrame = video ? Math.max(0, video.frameCount - 1) : trimEndFrame;
+  const isTrimmed = trimStartFrame > 0 || trimEndFrame < maxClipFrame;
+  const exportStart = rangeMode === 'full_clip' ? 0 : trimStartFrame;
+  const exportEnd = rangeMode === 'full_clip' ? maxClipFrame : trimEndFrame;
+  const exportFrameCount = Math.max(1, exportEnd - exportStart + 1);
 
   const handleStartExport = async () => {
     if (!video || !window.lotDesktop) return;
@@ -46,8 +52,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => 
         terrainGrid,
         codec,
         outputPath: outPath,
-        startFrame: trimStartFrame,
-        endFrame: trimEndFrame,
+        startFrame: exportStart,
+        endFrame: exportEnd,
         signal: ctrl.signal,
         onProgress: (pct, curr, total) => {
           setProgress(pct);
@@ -82,12 +88,54 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => 
 
         <div className="p-4 space-y-4">
           {video && (
-            <div className="p-2.5 rounded bg-surface border border-border flex justify-between text-[11px]">
-              <span className="text-slate-400">Source Sync:</span>
-              <span className="font-mono text-slate-200">
-                {video.width}×{video.height} · {video.fps.toFixed(2)} fps ({video.fpsNum}/
-                {video.fpsDen}) · {trimEndFrame - trimStartFrame + 1} frames
-              </span>
+            <div className="space-y-2">
+              <div className="p-2.5 rounded bg-surface border border-border flex justify-between text-[11px]">
+                <span className="text-slate-400">Source Sync:</span>
+                <span className="font-mono text-slate-200">
+                  {video.width}×{video.height} · {video.fps.toFixed(2)} fps ({video.fpsNum}/
+                  {video.fpsDen}) · {exportFrameCount} frames ({(exportFrameCount / video.fps).toFixed(1)}s)
+                </span>
+              </div>
+
+              {/* Export Range Choice for DaVinci Resolve Sync */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={exporting}
+                  onClick={() => setRangeMode('work_range')}
+                  className={`p-2 rounded border text-left transition ${
+                    rangeMode === 'work_range'
+                      ? 'bg-amber-500/15 border-amber-400/60 text-amber-100'
+                      : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="font-semibold text-[11px]">
+                    Work Range (F{trimStartFrame}–F{trimEndFrame})
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {isTrimmed
+                      ? 'Fastest render · embeds exact offset timecode for DaVinci Auto-Align.'
+                      : 'Matches full clip length.'}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={exporting}
+                  onClick={() => setRangeMode('full_clip')}
+                  className={`p-2 rounded border text-left transition ${
+                    rangeMode === 'full_clip'
+                      ? 'bg-amber-500/15 border-amber-400/60 text-amber-100'
+                      : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="font-semibold text-[11px]">
+                    Full Clip Length (F0–F{maxClipFrame})
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Drop flush at Frame 0 in DaVinci Track 2 (empty frames encode fast).
+                  </div>
+                </button>
+              </div>
             </div>
           )}
 

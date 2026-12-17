@@ -6,6 +6,7 @@ import {
   startAlphaExport,
 } from '../services/sidecarClient';
 import { GeospatialScene } from './GeospatialScene';
+import { computeAnimationFactor } from './KmlLotLayer';
 import { getSmoothedPoseForFrame } from './poseSmoothing';
 import type { TerrainHeightGrid } from './TerrainMeshLayer';
 
@@ -72,6 +73,9 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
     timecodeStart: video.timecodeStart ?? undefined,
   });
 
+  // Pre-allocated blank transparent RGBA8 frame for ultra-fast empty lead-in / lead-out encoding
+  const blankFrame = new Uint8ClampedArray(width * height * 4);
+
   try {
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) {
@@ -80,12 +84,44 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
       }
 
       const fIdx = startFrame + i;
+
+      // Fast-path: if no lot and no label is visible on this frame, send pre-allocated blank alpha!
+      const anyLotVisible = project.lots.some(
+        (l) =>
+          l.visible &&
+          computeAnimationFactor(
+            fIdx,
+            l.animation.inFrame,
+            l.animation.outFrame,
+            l.animation.transitionFrames,
+            l.animation.preset
+          ) > 0.001
+      );
+      const anyLabelVisible = project.labels.some(
+        (lb) =>
+          computeAnimationFactor(
+            fIdx,
+            lb.animation.inFrame,
+            lb.animation.outFrame,
+            lb.animation.transitionFrames,
+            lb.animation.preset
+          ) > 0.001
+      );
+
+      if (!anyLotVisible && !anyLabelVisible) {
+        await sendExportFrame(exportId, blankFrame);
+        if (onProgress) {
+          onProgress((i + 1) / totalFrames, i + 1, totalFrames);
+        }
+        continue;
+      }
+
       const pose = getSmoothedPoseForFrame(track.frames, fIdx, track.smoothingStrength ?? 0.75);
       if (pose) {
         scene.applyCameraPose(pose);
       }
 
-      // Render Three.js 3D polygons & 3D ground-plane text
+      // Render Three.js 3D polygons & 3D labels
       scene.renderFrame(fIdx, project.lots, project.labels, null);
 
       // Composite WebGL output + razor-sharp vector 2D Callout labels in straight RGBA

@@ -180,9 +180,60 @@ export const App: React.FC = () => {
           null,
           prev.originWgs84
         );
-        setStatusBanner(
-          'DJI 3D Telemetry locked at 75% smoothing! Click & drag the lot to fine-tune, or hit "3. Auto-Track & Align" for multi-frame satellite calibration.'
-        );
+
+        // If KML lots are already loaded, automatically run 3-Frame DJI + Satellite calibration
+        // right away so importing Video + KML is truly 1-step & locked!
+        const st = useProjectStore.getState().project;
+        const primaryLot = st.lots.find((l) => l.visible) ?? st.lots[0];
+        if (primaryLot && st.sourceVideo) {
+          setStatusBanner(
+            'DJI 3D Telemetry locked — running automatic 3-frame satellite calibration...'
+          );
+          autoCalibrateTrack({
+            videoPath,
+            originWgs84: originWgs84 ?? prev.originWgs84 ?? st.originWgs84,
+            lotVerticesWgs84: primaryLot.verticesWgs84,
+            startFrame: 0,
+            endFrame: Math.max(0, st.sourceVideo.frameCount - 1),
+            numSampleFrames: 3,
+            satelliteProvider: st.mapSettings.satelliteProvider,
+            demProvider: st.mapSettings.demProvider,
+            mapboxToken: st.mapSettings.mapboxToken,
+          })
+            .then((cal) => {
+              if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
+                setCameraTrack(
+                  {
+                    status: 'geo_aligned',
+                    intrinsics: cal.intrinsics,
+                    frames: cal.frames,
+                    landmarks: cal.landmarks ?? [],
+                    manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+                    smoothingStrength: 0.75,
+                    reprojectionErrorPx: cal.reprojectionErrorPx ?? null,
+                  },
+                  null,
+                  cal.originWgs84
+                );
+                const off = cal.posOffsetEnu;
+                const ypr = cal.yprOffsetDeg;
+                setStatusBanner(
+                  (cal.visualMatchCount ?? 0) >= 4 && off && ypr
+                    ? `Auto-calibrated across ${cal.sampledFrames?.length ?? 3} frames (${cal.visualMatchCount} satellite matches, alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°) at 75% smoothing.`
+                    : 'Auto-aligned with 3-axis gimbal DJI telemetry (EGM96 geoid-locked, 75% smoothing). Drag lot directly to fine-tune.'
+                );
+              }
+            })
+            .catch(() => {
+              setStatusBanner(
+                'DJI 3D Telemetry locked at 75% smoothing. Drag the lot directly to fine-tune.'
+              );
+            });
+        } else {
+          setStatusBanner(
+            'DJI 3D Telemetry locked at 75% smoothing! Load a KML/KMZ to auto-align lots.'
+          );
+        }
       }
     } catch {
       // Optional preview; ignore if clip has no DJI telemetry
@@ -298,8 +349,8 @@ export const App: React.FC = () => {
           videoPath: video.path,
           originWgs84: project.originWgs84,
           lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
-          startFrame: trimStartFrame,
-          endFrame: trimEndFrame,
+          startFrame: 0,
+          endFrame: Math.max(0, video.frameCount - 1),
           numSampleFrames: 3,
           satelliteProvider: project.mapSettings.satelliteProvider,
           demProvider: project.mapSettings.demProvider,

@@ -18,6 +18,35 @@ from typing import Callable, Optional
 from .ffprobe import find_ffmpeg_binary
 
 
+def compute_offset_timecode(
+    timecode_start: Optional[str], start_frame: int, fps_num: int, fps_den: int
+) -> str:
+    """Advance a SMPTE timecode string (or 00:00:00:00 if absent) by `start_frame` frames.
+
+    Ensures trimmed Work Range exports carry the EXACT source frame timecode so DaVinci
+    Resolve's 'Auto Align Clips -> Based on Timecode' locks shorter overlays frame-accurately!
+    """
+    fps_int = max(1, int(round(fps_num / max(1, fps_den))))
+    sep = ":"
+    base_frames = 0
+    if timecode_start:
+        if ";" in timecode_start:
+            sep = ";"
+        parts = timecode_start.replace(";", ":").strip().split(":")
+        if len(parts) == 4 and all(p.isdigit() for p in parts):
+            hh, mm, ss, ff = [int(p) for p in parts]
+            base_frames = ((hh * 3600 + mm * 60 + ss) * fps_int) + ff
+
+    total = max(0, base_frames + max(0, int(start_frame)))
+    ff = total % fps_int
+    total_sec = total // fps_int
+    ss = total_sec % 60
+    total_min = total_sec // 60
+    mm = total_min % 60
+    hh = (total_min // 60) % 24
+    return f"{hh:02d}:{mm:02d}:{ss:02d}{sep}{ff:02d}"
+
+
 @dataclass
 class ExportConfig:
     codec: str  # 'prores_4444' | 'qtrle_animation' | 'preview_mp4' | 'png_sequence'
@@ -66,7 +95,11 @@ class AlphaVideoPipeExporter:
             "pipe:0",
         ]
 
-        tc_args = ["-timecode", cfg.timecode_start] if cfg.timecode_start else []
+        # Always embed frame-accurate SMPTE timecode offset by start_frame for DaVinci Resolve auto-sync
+        offset_tc = compute_offset_timecode(
+            cfg.timecode_start, cfg.start_frame, cfg.fps_num, cfg.fps_den
+        )
+        tc_args = ["-timecode", offset_tc]
 
         if cfg.codec == "prores_4444":
             return (
