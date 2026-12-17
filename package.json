@@ -1,0 +1,14 @@
+{
+  "name": "drone-lot-overlays",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fast GPU-accelerated 3D drone camera tracking, 3D DEM KML lot overlays, animated labels, and straight-alpha ProRes 4444 .mov export.",
+  "scripts": {
+    "dev:engine": "engine\\.venv\\Scripts\\python.exe -m uvicorn lot_engine.server:app --host 127.0.0.1 --port 18420 --app-dir engine/src",
+    "dev:desktop": "npm --prefix apps/desktop run dev",
+    "build:desktop": "npm --prefix apps/desktop run build",
+    "typecheck": "npm --prefix apps/desktop run typecheck",
+    "test:engine": "engine\\.venv\\Scripts\\pytest.exe engine/tests -v",
+    "package:win": "npm --prefix apps/desktop run package:win"
+  }
+}

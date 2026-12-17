@@ -1,0 +1,6 @@
+pyproject.toml
+src/lot_engine.egg-info/PKG-INFO
+src/lot_engine.egg-info/SOURCES.txt
+src/lot_engine.egg-info/dependency_links.txt
+src/lot_engine.egg-info/requires.txt
+src/lot_engine.egg-info/top_level.txt

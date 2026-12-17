@@ -1,0 +1,39 @@
+appId: com.robcob.dronelotoverlays
+productName: Drone Lot Overlays
+copyright: Copyright © 2026 RobCob Industries
+directories:
+  output: apps/desktop/release
+  app: apps/desktop
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+extraResources:
+  - from: apps/desktop/resources/engine
+    to: engine
+    filter:
+      - '**/*'
+  - from: apps/desktop/resources/ffmpeg
+    to: ffmpeg
+    filter:
+      - '**/*'
+  - from: docs/THIRD_PARTY_LICENSES.md
+    to: THIRD_PARTY_LICENSES.md
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Drone Lot Overlays
+mac:
+  category: public.app-category.video
+  target:
+    - dmg

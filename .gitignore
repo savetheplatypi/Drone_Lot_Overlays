@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+engine/.venv/
+engine/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Build artifacts
+apps/desktop/dist/
+apps/desktop/dist-electron/
+apps/desktop/release/
+dist/
+build/
+*.spec.bak
+
+# Local caches & temporary tracking workspaces
+.cache/
+engine/cache/
+*.tmp
+*.log
+
+# User test footage & exports (keep out of Git)
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.avi
+*.mkv
+*.srt
+*.SRT
+*.tif
+*.tiff
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/settings.json

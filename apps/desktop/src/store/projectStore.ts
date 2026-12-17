@@ -1,0 +1,320 @@
+import { create } from 'zustand';
+import type {
+  AnimatedLabel,
+  CameraTrackData,
+  LandmarkCorrespondence,
+  LotFeature,
+  LotProject,
+  ManualNudge,
+  MapProviderSettings,
+  SourceVideoMeta,
+  Wgs84Origin,
+} from '@shared/schema/project.schema';
+
+const DEFAULT_MAP_SETTINGS: MapProviderSettings = {
+  satelliteProvider: 'esri',
+  demProvider: 'usgs_3dep_and_terrarium',
+};
+
+const DEFAULT_NUDGE: ManualNudge = {
+  offsetEnu: [0, 0, 0],
+  rotationDeg: [0, 0, 0],
+  scale: 1.0,
+};
+
+function createEmptyProject(): LotProject {
+  return {
+    version: '1.0',
+    name: 'Untitled Lot Project',
+    cameraMode: 'tracked_video',
+    originWgs84: null,
+    kmlSourcePath: null,
+    sourceVideo: null,
+    cameraTrack: null,
+    lots: [],
+    labels: [],
+    mapSettings: { ...DEFAULT_MAP_SETTINGS },
+  };
+}
+
+export interface PendingLandmarkPick {
+  lat: number;
+  lon: number;
+}
+
+export interface AppState {
+  project: LotProject;
+  projectFilePath: string | null;
+  proxyVideoPath: string | null;
+  activeTrackJobId: string | null;
+  currentFrame: number;
+  isPlaying: boolean;
+  trimStartFrame: number;
+  trimEndFrame: number;
+  selectedLotId: string | null;
+  selectedLabelId: string | null;
+  /** When set, the next click on the video viewport completes this satellite<->video landmark pair */
+  pendingLandmark: PendingLandmarkPick | null;
+  /** Right-hand sidebar active tab */
+  inspectorTab: 'align' | 'lots' | 'labels';
+  /** Tracking job status banner */
+  trackProgress: { active: boolean; progress: number; message: string; error?: string | null };
+  /** Loaded custom/system fonts */
+  availableFonts: string[];
+
+  // Actions
+  setProject: (proj: LotProject, filePath?: string | null) => void;
+  setSourceVideo: (meta: SourceVideoMeta, proxyPath?: string | null) => void;
+  setKmlData: (kmlPath: string, origin: Wgs84Origin, lots: LotFeature[]) => void;
+  setCameraTrack: (track: CameraTrackData, jobId?: string | null, originOverride?: Wgs84Origin | null) => void;
+  setCurrentFrame: (frame: number) => void;
+  setIsPlaying: (playing: boolean) => void;
+  setTrimRange: (start: number, end: number) => void;
+  setInspectorTab: (tab: 'align' | 'lots' | 'labels') => void;
+  setTrackProgress: (p: { active: boolean; progress: number; message: string; error?: string | null }) => void;
+
+  // Lots
+  selectLot: (id: string | null) => void;
+  updateLot: (id: string, patch: Partial<LotFeature>) => void;
+  updateLotStyle: (id: string, patch: Partial<LotFeature['style']>) => void;
+  updateLotAnimation: (id: string, patch: Partial<LotFeature['animation']>) => void;
+
+  // Labels
+  selectLabel: (id: string | null) => void;
+  addLabel: (label: AnimatedLabel) => void;
+  updateLabel: (id: string, patch: Partial<AnimatedLabel>) => void;
+  updateLabelAnimation: (id: string, patch: Partial<AnimatedLabel['animation']>) => void;
+  removeLabel: (id: string) => void;
+
+  // Alignment & Nudge
+  setPendingLandmark: (pt: PendingLandmarkPick | null) => void;
+  addLandmark: (lm: LandmarkCorrespondence) => void;
+  removeLandmark: (id: string) => void;
+  clearLandmarks: () => void;
+  updateManualNudge: (patch: Partial<ManualNudge>) => void;
+  resetManualNudge: () => void;
+
+  // Settings & Fonts
+  updateMapSettings: (patch: Partial<MapProviderSettings>) => void;
+  setAvailableFonts: (fonts: string[]) => void;
+  addAvailableFont: (family: string) => void;
+}
+
+export const useProjectStore = create<AppState>((set) => ({
+  project: createEmptyProject(),
+  projectFilePath: null,
+  proxyVideoPath: null,
+  activeTrackJobId: null,
+  currentFrame: 0,
+  isPlaying: false,
+  trimStartFrame: 0,
+  trimEndFrame: 300,
+  selectedLotId: null,
+  selectedLabelId: null,
+  pendingLandmark: null,
+  inspectorTab: 'align',
+  trackProgress: { active: false, progress: 0, message: '' },
+  availableFonts: ['Georgia', 'Times New Roman', 'Garamond', 'Segoe UI', 'Arial', 'Helvetica Neue'],
+
+  setProject: (proj, filePath = null) =>
+    set({
+      project: proj,
+      projectFilePath: filePath,
+      currentFrame: 0,
+      isPlaying: false,
+      trimStartFrame: 0,
+      trimEndFrame: proj.sourceVideo ? Math.max(1, proj.sourceVideo.frameCount - 1) : 300,
+      selectedLotId: proj.lots[0]?.id ?? null,
+      selectedLabelId: proj.labels[0]?.id ?? null,
+    }),
+
+  setSourceVideo: (meta, proxyPath = null) =>
+    set((s) => {
+      const last = Math.max(1, meta.frameCount - 1);
+      // Sync existing lot/label outFrames if they were default
+      const updatedLots = s.project.lots.map((l) => ({
+        ...l,
+        animation: { ...l.animation, outFrame: Math.min(last, Math.max(l.animation.outFrame, last)) },
+      }));
+      return {
+        proxyVideoPath: proxyPath,
+        currentFrame: 0,
+        isPlaying: false,
+        trimStartFrame: 0,
+        trimEndFrame: Math.min(last, Math.round(meta.fps * 15)), // Default 15s segment for snappy tracking
+        project: {
+          ...s.project,
+          sourceVideo: meta,
+          lots: updatedLots,
+        },
+      };
+    }),
+
+  setKmlData: (kmlPath, origin, lots) =>
+    set((s) => ({
+      selectedLotId: lots[0]?.id ?? null,
+      project: {
+        ...s.project,
+        kmlSourcePath: kmlPath,
+        originWgs84: origin,
+        lots,
+      },
+    })),
+
+  setCameraTrack: (track, jobId = null, originOverride = null) =>
+    set((s) => ({
+      activeTrackJobId: jobId ?? s.activeTrackJobId,
+      project: {
+        ...s.project,
+        originWgs84: s.project.originWgs84 ?? originOverride ?? null,
+        cameraTrack: track,
+      },
+    })),
+
+  setCurrentFrame: (frame) => set({ currentFrame: Math.max(0, Math.round(frame)) }),
+  setIsPlaying: (playing) => set({ isPlaying: playing }),
+  setTrimRange: (start, end) =>
+    set({ trimStartFrame: Math.max(0, Math.round(start)), trimEndFrame: Math.max(1, Math.round(end)) }),
+  setInspectorTab: (tab) => set({ inspectorTab: tab }),
+  setTrackProgress: (p) => set({ trackProgress: p }),
+
+  selectLot: (id) => set({ selectedLotId: id }),
+  updateLot: (id, patch) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        lots: s.project.lots.map((l) => (l.id === id ? { ...l, ...patch } : l)),
+      },
+    })),
+  updateLotStyle: (id, patch) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        lots: s.project.lots.map((l) =>
+          l.id === id ? { ...l, style: { ...l.style, ...patch } } : l
+        ),
+      },
+    })),
+  updateLotAnimation: (id, patch) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        lots: s.project.lots.map((l) =>
+          l.id === id ? { ...l, animation: { ...l.animation, ...patch } } : l
+        ),
+      },
+    })),
+
+  selectLabel: (id) => set({ selectedLabelId: id }),
+  addLabel: (label) =>
+    set((s) => ({
+      selectedLabelId: label.id,
+      project: {
+        ...s.project,
+        labels: [...s.project.labels, label],
+      },
+    })),
+  updateLabel: (id, patch) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        labels: s.project.labels.map((lb) => (lb.id === id ? { ...lb, ...patch } : lb)),
+      },
+    })),
+  updateLabelAnimation: (id, patch) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        labels: s.project.labels.map((lb) =>
+          lb.id === id ? { ...lb, animation: { ...lb.animation, ...patch } } : lb
+        ),
+      },
+    })),
+  removeLabel: (id) =>
+    set((s) => ({
+      selectedLabelId: s.selectedLabelId === id ? null : s.selectedLabelId,
+      project: {
+        ...s.project,
+        labels: s.project.labels.filter((lb) => lb.id !== id),
+      },
+    })),
+
+  setPendingLandmark: (pt) => set({ pendingLandmark: pt }),
+  addLandmark: (lm) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        pendingLandmark: null,
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            landmarks: [...s.project.cameraTrack.landmarks, lm],
+          },
+        },
+      };
+    }),
+  removeLandmark: (id) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            landmarks: s.project.cameraTrack.landmarks.filter((l) => l.id !== id),
+          },
+        },
+      };
+    }),
+  clearLandmarks: () =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        pendingLandmark: null,
+        project: {
+          ...s.project,
+          cameraTrack: { ...s.project.cameraTrack, landmarks: [] },
+        },
+      };
+    }),
+
+  updateManualNudge: (patch) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            manualNudge: { ...s.project.cameraTrack.manualNudge, ...patch },
+          },
+        },
+      };
+    }),
+  resetManualNudge: () =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        project: {
+          ...s.project,
+          cameraTrack: { ...s.project.cameraTrack, manualNudge: { ...DEFAULT_NUDGE } },
+        },
+      };
+    }),
+
+  updateMapSettings: (patch) =>
+    set((s) => ({
+      project: {
+        ...s.project,
+        mapSettings: { ...s.project.mapSettings, ...patch },
+      },
+    })),
+  setAvailableFonts: (fonts) => set({ availableFonts: fonts }),
+  addAvailableFont: (family) =>
+    set((s) => ({
+      availableFonts: s.availableFonts.includes(family)
+        ? s.availableFonts
+        : [family, ...s.availableFonts],
+    })),
+}));

@@ -1,0 +1,383 @@
+"""Fast 3D Drone Camera Tracker using FFmpeg proxy extraction, pycolmap sequential SfM,
+optical-flow/spline full-FPS pose generation, and optional DJI telemetry Sim(3) auto-alignment.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import pycolmap
+
+from ..geo.align_solver import (
+    CameraIntrinsicsModel,
+    FrameExtrinsics,
+    Sim3Transform,
+    apply_sim3_to_extrinsics,
+    umeyama_sim3,
+)
+from ..geo.enu_projection import EnuOrigin, wgs84_batch_to_enu
+from ..media.ffprobe import VideoMetadata, find_ffmpeg_binary, probe_video
+from ..media.srt_parser import TelemetrySample, load_video_telemetry
+from .frame_refiner import interpolate_keyframes_smooth
+
+
+@dataclass
+class TrackOptions:
+    start_frame: int = 0
+    end_frame: Optional[int] = None
+    analysis_width: int = 960
+    target_keyframe_fps: float = 2.0
+    max_keyframes: int = 90
+    max_num_features: int = 1600
+    sequential_overlap: int = 6
+    use_telemetry_auto_align: bool = True
+
+
+@dataclass
+class TrackResult:
+    video_meta: VideoMetadata
+    intrinsics: CameraIntrinsicsModel
+    sfm_frames: List[FrameExtrinsics]
+    aligned_frames: Optional[List[FrameExtrinsics]] = None
+    telemetry_origin: Optional[EnuOrigin] = None
+    telemetry_sim3: Optional[Sim3Transform] = None
+    telemetry_scale_meters: Optional[float] = None
+    num_keyframes_extracted: int = 0
+    num_keyframes_registered: int = 0
+    num_points3d: int = 0
+    mean_reprojection_error_px: float = 0.0
+    elapsed_sec: float = 0.0
+    sparse_points_sfm: List[List[float]] = field(default_factory=list)
+
+
+ProgressCallback = Callable[[float, str], None]
+
+
+def _extract_keyframes_ffmpeg(
+    video_path: str,
+    meta: VideoMetadata,
+    start_frame: int,
+    end_frame: int,
+    stride: int,
+    analysis_width: int,
+    out_dir: Path,
+) -> List[Tuple[int, Path]]:
+    """Extract keyframe JPEGs cleanly using FFmpeg select filter (fast & handles 10-bit HEVC)."""
+    ffmpeg = find_ffmpeg_binary()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Calculate exact timestamp for fast input seek slightly before start_frame, then trim exact frames
+    start_sec = start_frame / meta.fps
+    duration_sec = (end_frame - start_frame + 1) / meta.fps
+
+    # Compute analysis height preserving aspect ratio (divisible by 2)
+    scale_w = min(analysis_width, meta.width)
+    scale_h = int(round(meta.height * (scale_w / meta.width)))
+    scale_h -= scale_h % 2
+
+    vf = f"select='not(mod(n\\,{stride}))',scale={scale_w}:{scale_h}"
+    pattern = str(out_dir / "kf_%05d.jpg")
+
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start_sec:.6f}",
+        "-i",
+        video_path,
+        "-t",
+        f"{duration_sec:.6f}",
+        "-vf",
+        vf,
+        "-vsync",
+        "vfr",
+        "-q:v",
+        "2",
+        pattern,
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+    files = sorted(out_dir.glob("kf_*.jpg"))
+    result: List[Tuple[int, Path]] = []
+    for idx, fpath in enumerate(files):
+        fidx = start_frame + idx * stride
+        if fidx <= end_frame:
+            result.append((fidx, fpath))
+    return result
+
+
+def _try_auto_align_with_telemetry(
+    sfm_frames: List[FrameExtrinsics],
+    telemetry: List[TelemetrySample],
+    origin_hint: Optional[EnuOrigin] = None,
+) -> Tuple[Optional[Sim3Transform], Optional[EnuOrigin], Optional[float]]:
+    """Align SfM camera trajectory to DJI GPS ENU trajectory via Umeyama Sim(3)."""
+    if not telemetry or len(sfm_frames) < 4:
+        return None, None, None
+
+    telem_by_frame: Dict[int, TelemetrySample] = {s.frame_index: s for s in telemetry}
+    max_telem_frame = max(telem_by_frame.keys())
+
+    # Match SfM frames to nearest telemetry sample (within 2 frames)
+    matched_sfm_centers = []
+    matched_lat_lon_alt = []
+    for f in sfm_frames:
+        sample = telem_by_frame.get(f.frame_index)
+        if sample is None:
+            # Nearest within +/- 2 frames
+            for delta in (1, -1, 2, -2):
+                cand = telem_by_frame.get(f.frame_index + delta)
+                if cand is not None:
+                    sample = cand
+                    break
+        if sample is None and f.frame_index <= max_telem_frame:
+            continue
+        if sample is not None:
+            matched_sfm_centers.append(f.camera_center)
+            matched_lat_lon_alt.append((sample.lat, sample.lon, sample.abs_alt_m))
+
+    if len(matched_sfm_centers) < 6:
+        return None, None, None
+
+    origin = origin_hint or EnuOrigin(
+        lat_deg=float(np.mean([p[0] for p in matched_lat_lon_alt])),
+        lon_deg=float(np.mean([p[1] for p in matched_lat_lon_alt])),
+        alt_m=float(np.mean([p[2] for p in matched_lat_lon_alt])),
+    )
+    gps_enu = wgs84_batch_to_enu(matched_lat_lon_alt, origin)
+    sfm_arr = np.asarray(matched_sfm_centers, dtype=np.float64)
+
+    # Ensure drone actually translated enough (> 5 meters) for stable Sim(3) scale
+    gps_span = float(np.linalg.norm(gps_enu.max(axis=0) - gps_enu.min(axis=0)))
+    if gps_span < 5.0:
+        return None, origin, None
+
+    # Deduplicate static GPS samples (DJI GPS often updates at 10Hz while video is 60Hz)
+    keep_idx = [0]
+    for i in range(1, len(gps_enu)):
+        if np.linalg.norm(gps_enu[i] - gps_enu[keep_idx[-1]]) > 0.2:
+            keep_idx.append(i)
+    if len(keep_idx) < 4:
+        return None, origin, None
+
+    sim3 = umeyama_sim3(sfm_arr[keep_idx], gps_enu[keep_idx])
+    # Compute total drone travel path length in meters
+    diffs = np.diff(gps_enu[keep_idx], axis=0)
+    path_len_m = float(np.sum(np.linalg.norm(diffs, axis=1)))
+    return sim3, origin, path_len_m
+
+
+def track_drone_video(
+    video_path: str,
+    options: Optional[TrackOptions] = None,
+    origin_hint: Optional[EnuOrigin] = None,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> TrackResult:
+    """Run full 3D camera tracking on a drone clip segment and return calibrated per-frame poses."""
+    t0 = time.perf_counter()
+    opts = options or TrackOptions()
+
+    def report(pct: float, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    report(0.02, "Probing video metadata...")
+    meta = probe_video(video_path)
+    start_f = max(0, opts.start_frame)
+    end_f = min(meta.frame_count - 1, opts.end_frame) if opts.end_frame is not None else (meta.frame_count - 1)
+    if end_f <= start_f:
+        raise ValueError(f"Invalid frame range: {start_f}..{end_f}")
+
+    total_frames = end_f - start_f + 1
+    stride = max(1, int(round(meta.fps / opts.target_keyframe_fps)))
+    # Cap total keyframes so even long 45s clips stay super fast
+    if (total_frames / stride) > opts.max_keyframes:
+        stride = max(1, int(math.ceil(total_frames / opts.max_keyframes)))
+
+    work_dir = Path(tempfile.mkdtemp(prefix="lot_track_"))
+    try:
+        img_dir = work_dir / "images"
+        db_path = work_dir / "database.db"
+        sparse_dir = work_dir / "sparse"
+        sparse_dir.mkdir(parents=True, exist_ok=True)
+
+        report(0.08, f"Extracting analysis keyframes (every {stride} frames)...")
+        kf_entries = _extract_keyframes_ffmpeg(
+            video_path, meta, start_f, end_f, stride, opts.analysis_width, img_dir
+        )
+        if len(kf_entries) < 4:
+            raise RuntimeError(
+                f"Too few keyframes extracted ({len(kf_entries)}). Need at least 4 frames with motion."
+            )
+        fname_to_frameidx: Dict[str, int] = {p.name: fi for fi, p in kf_entries}
+
+        # Step 1: Feature extraction (pycolmap SIFT with SINGLE SIMPLE_PINHOLE camera model).
+        # Modern DJI drones undistort video in-camera; fixing k1=0 prevents focal/distortion
+        # degeneracy over distant mountain slopes and dramatically improves registration rate.
+        report(0.22, f"Extracting 3D features across {len(kf_entries)} keyframes...")
+        reader_opts = pycolmap.ImageReaderOptions()
+        reader_opts.camera_model = "SIMPLE_PINHOLE"
+        # Sensible 28mm-eq drone prior: f ~= 0.78 * width (still refined by bundle adjustment)
+        scale_w = min(opts.analysis_width, meta.width)
+        scale_h = int(round(meta.height * (scale_w / meta.width)))
+        scale_h -= scale_h % 2
+        f_prior = round(scale_w * 0.78, 2)
+        reader_opts.camera_params = f"{f_prior},{scale_w / 2.0:.2f},{scale_h / 2.0:.2f}"
+
+        extract_opts = pycolmap.FeatureExtractionOptions()
+        extract_opts.max_image_size = opts.analysis_width
+        extract_opts.sift.max_num_features = opts.max_num_features
+        extract_opts.num_threads = max(1, (os.cpu_count() or 4) - 1)
+
+        pycolmap.extract_features(
+            database_path=str(db_path),
+            image_path=str(img_dir),
+            camera_mode=pycolmap.CameraMode.SINGLE,
+            reader_options=reader_opts,
+            extraction_options=extract_opts,
+            device=pycolmap.Device.auto,
+        )
+
+        # Step 2: Sequential feature matching (fast linear overlap for smooth drone trajectories)
+        report(0.45, "Matching sequential drone frames...")
+        pairing_opts = pycolmap.SequentialPairingOptions()
+        pairing_opts.overlap = min(opts.sequential_overlap, len(kf_entries))
+        pairing_opts.quadratic_overlap = False
+        pairing_opts.num_threads = max(1, (os.cpu_count() or 4) - 1)
+
+        match_opts = pycolmap.FeatureMatchingOptions()
+        match_opts.num_threads = max(1, (os.cpu_count() or 4) - 1)
+
+        pycolmap.match_sequential(
+            database_path=str(db_path),
+            matching_options=match_opts,
+            pairing_options=pairing_opts,
+            device=pycolmap.Device.auto,
+        )
+
+        # Step 3: Incremental 3D SfM + Bundle Adjustment
+        # Lock focal length during incremental registration so high-altitude drone shots
+        # with shallow terrain parallax cannot suffer focal-length collapse on the initial pair.
+        report(0.65, "Solving 3D camera trajectory & bundle adjustment...")
+        mapper_opts = pycolmap.IncrementalPipelineOptions()
+        mapper_opts.multiple_models = False
+        mapper_opts.extract_colors = False
+        mapper_opts.ba_refine_focal_length = False
+        mapper_opts.ba_refine_extra_params = False
+        mapper_opts.ba_global_max_num_iterations = 25
+        mapper_opts.ba_local_max_num_iterations = 15
+        mapper_opts.ba_global_frames_ratio = 1.4
+        mapper_opts.num_threads = max(1, (os.cpu_count() or 4) - 1)
+
+        recons = pycolmap.incremental_mapping(
+            database_path=str(db_path),
+            image_path=str(img_dir),
+            output_path=str(sparse_dir),
+            options=mapper_opts,
+        )
+        if not recons:
+            raise RuntimeError(
+                "3D camera tracking failed to reconstruct a model. Try a clip segment with more camera translation/parallax."
+            )
+
+        # Pick largest reconstruction by registered images
+        best_rec = max(recons.values(), key=lambda r: r.num_reg_images())
+        if best_rec.num_reg_images() < 3:
+            raise RuntimeError("Too few keyframes registered in 3D reconstruction.")
+
+        # Extract intrinsics scaled back up to FULL source video resolution
+        cam = next(iter(best_rec.cameras.values()))
+        scale_x = meta.width / float(cam.width)
+        scale_y = meta.height / float(cam.height)
+        K_an = cam.calibration_matrix()
+        k1 = float(cam.params[3]) if len(cam.params) >= 4 else 0.0
+        k2 = float(cam.params[4]) if len(cam.params) >= 5 else 0.0
+
+        intrinsics_full = CameraIntrinsicsModel(
+            width=meta.width,
+            height=meta.height,
+            fx=float(K_an[0, 0] * scale_x),
+            fy=float(K_an[1, 1] * scale_y),
+            cx=float(K_an[0, 2] * scale_x),
+            cy=float(K_an[1, 2] * scale_y),
+            k1=k1,
+            k2=k2,
+        )
+
+        # Extract keyframe poses
+        kf_poses: List[FrameExtrinsics] = []
+        for img in best_rec.images.values():
+            if not img.has_pose:
+                continue
+            fidx = fname_to_frameidx.get(img.name)
+            if fidx is None:
+                continue
+            pose = img.cam_from_world()
+            R = np.asarray(pose.rotation.matrix(), dtype=np.float64)
+            t = np.asarray(pose.translation, dtype=np.float64).reshape(3)
+            kf_poses.append(FrameExtrinsics(frame_index=fidx, R_w2c=R, t_w2c=t))
+
+        kf_poses.sort(key=lambda f: f.frame_index)
+        mean_reproj = float(best_rec.compute_mean_reprojection_error())
+        num_pts = int(best_rec.num_points3D())
+
+        # Subsample up to 2,000 sparse 3D points for optional 3D viewport visualization
+        pts_list: List[List[float]] = []
+        all_pts = list(best_rec.points3D.values())
+        step_p = max(1, len(all_pts) // 2000)
+        for p3 in all_pts[::step_p]:
+            xyz = p3.xyz
+            pts_list.append([float(xyz[0]), float(xyz[1]), float(xyz[2])])
+
+        report(0.85, f"Interpolating smooth 3D camera path across {total_frames} frames...")
+        full_sfm_frames = interpolate_keyframes_smooth(kf_poses, start_f, end_f)
+
+        # Step 4: Optional DJI embedded/SRT telemetry auto-alignment!
+        aligned_frames: Optional[List[FrameExtrinsics]] = None
+        telem_sim3: Optional[Sim3Transform] = None
+        telem_origin: Optional[EnuOrigin] = origin_hint
+        telem_scale_m: Optional[float] = None
+
+        if opts.use_telemetry_auto_align and (
+            meta.has_embedded_dji_telemetry or meta.srt_telemetry_path
+        ):
+            report(0.92, "Auto-aligning 3D track using DJI telemetry...")
+            telemetry = load_video_telemetry(video_path)
+            telem_sim3, telem_origin, telem_scale_m = _try_auto_align_with_telemetry(
+                full_sfm_frames, telemetry, origin_hint=origin_hint
+            )
+            if telem_sim3 is not None:
+                aligned_frames = apply_sim3_to_extrinsics(full_sfm_frames, telem_sim3)
+
+        elapsed = time.perf_counter() - t0
+        report(1.0, f"3D tracking complete in {elapsed:.1f}s ({len(kf_poses)}/{len(kf_entries)} keyframes locked)")
+
+        return TrackResult(
+            video_meta=meta,
+            intrinsics=intrinsics_full,
+            sfm_frames=full_sfm_frames,
+            aligned_frames=aligned_frames,
+            telemetry_origin=telem_origin,
+            telemetry_sim3=telem_sim3,
+            telemetry_scale_meters=telem_scale_m,
+            num_keyframes_extracted=len(kf_entries),
+            num_keyframes_registered=len(kf_poses),
+            num_points3d=num_pts,
+            mean_reprojection_error_px=mean_reproj,
+            elapsed_sec=elapsed,
+            sparse_points_sfm=pts_list,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)

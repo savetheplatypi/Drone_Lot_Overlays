@@ -1,0 +1,17 @@
+Metadata-Version: 2.4
+Name: lot-engine
+Version: 0.1.0
+Summary: Commercial-safe local 3D drone tracking, DEM KML draping, and alpha .mov export engine
+Requires-Python: >=3.11
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.32.0
+Requires-Dist: numpy<2.3.0,>=1.26.0
+Requires-Dist: scipy>=1.13.0
+Requires-Dist: opencv-python-headless>=4.10.0
+Requires-Dist: pycolmap>=3.10.0
+Requires-Dist: onnxruntime-directml>=1.19.0
+Requires-Dist: Pillow>=10.4.0
+Requires-Dist: httpx>=0.27.0
+Requires-Dist: pydantic>=2.9.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.3.0; extra == "dev"
