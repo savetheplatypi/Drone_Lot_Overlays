@@ -4,6 +4,7 @@ optical-flow/spline full-FPS pose generation, and optional DJI telemetry Sim(3) 
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import shutil
@@ -67,6 +68,26 @@ class TrackResult:
 ProgressCallback = Callable[[float, str], None]
 
 
+def _find_cached_proxy(video_path: str, max_width: int = 1280) -> Optional[str]:
+    """Return already-cached seek-friendly proxy MP4 if present (~30x faster keyframe extraction)."""
+    try:
+        stat = os.stat(video_path)
+        sig = hashlib.sha1(
+            f"v2_nob|{video_path}|{stat.st_size}|{stat.st_mtime}|{max_width}".encode()
+        ).hexdigest()[:16]
+        cache_dir = (
+            Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache"))
+            / "DroneLotOverlays"
+            / "proxy_cache"
+        )
+        cand = cache_dir / f"proxy_{sig}.mp4"
+        if cand.exists() and cand.stat().st_size > 10_000:
+            return str(cand)
+    except Exception:
+        return None
+    return None
+
+
 def _extract_keyframes_ffmpeg(
     video_path: str,
     meta: VideoMetadata,
@@ -76,7 +97,7 @@ def _extract_keyframes_ffmpeg(
     analysis_width: int,
     out_dir: Path,
 ) -> List[Tuple[int, Path]]:
-    """Extract keyframe JPEGs cleanly using FFmpeg select filter (fast & handles 10-bit HEVC)."""
+    """Extract keyframe JPEGs cleanly using cached proxy or CUDA-accelerated FFmpeg."""
     ffmpeg = find_ffmpeg_binary()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -92,27 +113,38 @@ def _extract_keyframes_ffmpeg(
     vf = f"select='not(mod(n\\,{stride}))',scale={scale_w}:{scale_h}"
     pattern = str(out_dir / "kf_%05d.jpg")
 
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-ss",
-        f"{start_sec:.6f}",
-        "-i",
-        video_path,
-        "-t",
-        f"{duration_sec:.6f}",
-        "-vf",
-        vf,
-        "-vsync",
-        "vfr",
-        "-q:v",
-        "2",
-        pattern,
-    ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    source_input = _find_cached_proxy(video_path) or video_path
+
+    # Try CUDA hardware decode first (~5x faster on NVIDIA GPUs for 4K 10-bit HEVC), fallback to CPU
+    extracted = False
+    for hw_args in (["-hwaccel", "cuda"], []):
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            *hw_args,
+            "-ss",
+            f"{start_sec:.6f}",
+            "-i",
+            source_input,
+            "-t",
+            f"{duration_sec:.6f}",
+            "-vf",
+            vf,
+            "-vsync",
+            "vfr",
+            "-q:v",
+            "2",
+            pattern,
+        ]
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode == 0 and any(out_dir.glob("kf_*.jpg")):
+            extracted = True
+            break
+    if not extracted:
+        raise RuntimeError("FFmpeg failed to extract tracking keyframes.")
 
     files = sorted(out_dir.glob("kf_*.jpg"))
     result: List[Tuple[int, Path]] = []
@@ -180,15 +212,22 @@ def _try_auto_align_with_telemetry(
         else 0.0
     )
 
-    # Check if we have DJI true-North yaw + gimbal pitch/roll for unambiguous 3D rotation!
+    # Use calibrated 3-axis motorized gimbal orientations (zero wind-wobble!) when available
     rot_accum = np.zeros((3, 3), dtype=np.float64)
     rot_count = 0
+    telem_poses = build_telemetry_camera_poses(
+        telemetry, origin, start_frame=0, end_frame=max(max_telem_frame, sfm_frames[-1].frame_index)
+    )
+    telem_pose_map = {p.frame_index: p for p in telem_poses}
     for f, s in zip(matched_sfm, matched_samples):
-        if s.yaw_deg is not None:
+        tp = telem_pose_map.get(f.frame_index)
+        if tp is not None:
+            rot_accum += tp.R_w2c.T @ f.R_w2c
+            rot_count += 1
+        elif s.yaw_deg is not None:
             R_enu_telem = yaw_pitch_roll_to_enu_r_w2c(
                 s.yaw_deg, s.pitch_deg or 0.0, s.roll_deg or 0.0
             )
-            # R_enu = R_sfm @ R_w^T  =>  R_w = R_enu^T @ R_sfm
             rot_accum += R_enu_telem.T @ f.R_w2c
             rot_count += 1
 

@@ -69,6 +69,31 @@ function appendUniformTerrainTriangle(
   appendUniformTerrainTriangle(outPositions, ab, bc, ca, grid, liftMeters, next);
 }
 
+/**
+ * Subdivide a border edge with the EXACT same uniform midpoint terrain sampling as
+ * `appendUniformTerrainTriangle` so the white stroke hugs the exact 3D curved ridge
+ * boundary of the fill mesh (zero red fill poking outside the white border!).
+ */
+function appendUniformTerrainBorderEdge(
+  outCoords: number[],
+  a: [number, number, number],
+  b: [number, number, number],
+  grid: TerrainHeightGrid | null,
+  liftMeters: number,
+  levels: number
+): void {
+  if (levels <= 0 || !grid) {
+    outCoords.push(b[0], b[1], b[2] + liftMeters);
+    return;
+  }
+  const mx = (a[0] + b[0]) * 0.5;
+  const my = (a[1] + b[1]) * 0.5;
+  const mz = sampleTerrainGridZ(grid, mx, my, (a[2] + b[2]) * 0.5);
+  const mid: [number, number, number] = [mx, my, mz];
+  appendUniformTerrainBorderEdge(outCoords, a, mid, grid, liftMeters, levels - 1);
+  appendUniformTerrainBorderEdge(outCoords, mid, b, grid, liftMeters, levels - 1);
+}
+
 export function projectVerticesToBestFitSlopePlane(
   pts: Array<[number, number, number]>
 ): Array<[number, number, number]> {
@@ -218,12 +243,20 @@ export class KmlLotLayer {
       const fillMesh = new THREE.Mesh(fillGeom, fillMat);
       fillMesh.renderOrder = 10;
 
-      // Closed 3D border flush on the exact subdivided DEM perimeter
-      const borderCoords: number[] = [];
+      // Closed 3D border subdivided identically to the fill mesh so it hugs every curved ridge crest
+      const borderCoords: number[] = [pts[0][0], pts[0][1], pts[0][2] + borderLift];
       for (let i = 0; i < pts.length; i++) {
-        borderCoords.push(pts[i][0], pts[i][1], pts[i][2] + borderLift);
+        const nextPt = pts[(i + 1) % pts.length];
+        appendUniformTerrainBorderEdge(
+          borderCoords,
+          pts[i],
+          nextPt,
+          useTerrainHoldout ? terrainGrid : null,
+          borderLift,
+          subLevels
+        );
       }
-      borderCoords.push(pts[0][0], pts[0][1], pts[0][2] + borderLift);
+      const totalBorderSegments = Math.max(1, borderCoords.length / 3 - 1);
 
       const lineGeom = new LineGeometry();
       lineGeom.setPositions(borderCoords);
@@ -260,7 +293,7 @@ export class KmlLotLayer {
         fillMat,
         borderLine,
         borderMat,
-        totalBorderSegments: pts.length,
+        totalBorderSegments,
       });
     }
   }

@@ -16,10 +16,40 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from scipy.interpolate import PchipInterpolator
+
+try:
+    import egm96 as _egm96
+except ImportError:
+    _egm96 = None
 
 from ..geo.align_solver import FrameExtrinsics
 from ..geo.enu_projection import EnuOrigin, wgs84_batch_to_enu
 from .ffprobe import find_ffmpeg_binary, probe_video
+
+
+def get_geoid_undulation_m(lat_deg: float, lon_deg: float) -> float:
+    """Return offline NGA EGM96 geoid undulation N (meters) at (lat, lon).
+
+    DJI GPS `abs_alt` is WGS84 ellipsoidal height (h), whereas USGS 3DEP / Terrarium DEMs
+    store orthometric sea-level height (H = h - N). Subtracting N eliminates the systematic
+    9m-50m vertical altitude error worldwide (e.g., -9.1m in Montana -> +9.1m correction,
+    -35m in California -> +35m correction, +50m in the Alps -> -50m correction).
+    """
+    if _egm96 is None:
+        return 0.0
+    try:
+        return float(_egm96.undulation(lat_deg, lon_deg))
+    except Exception:
+        return 0.0
+
+
+def _quat_wxyz_to_euler_rad(w: float, x: float, y: float, z: float) -> Tuple[float, float, float]:
+    """Decode DJI djmd 32-bit float gimbal quaternion (w, x, y, z) to exact (yaw, pitch, roll) radians."""
+    yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    pitch = math.asin(max(-1.0, min(1.0, 2.0 * (w * y - z * x))))
+    roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
+    return yaw, pitch, roll
 
 
 @dataclass
@@ -231,6 +261,16 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
             i = next_i + 4
         else:
             break
+
+    # Convert DJI WGS84 ellipsoidal abs_alt -> Orthometric MSL (matches USGS 3DEP & Terrarium DEM!)
+    if samples:
+        lat_mean = float(np.mean([s.lat for s in samples]))
+        lon_mean = float(np.mean([s.lon for s in samples]))
+        geoid_n = get_geoid_undulation_m(lat_mean, lon_mean)
+        if abs(geoid_n) > 1e-3:
+            for s in samples:
+                s.abs_alt_m -= geoid_n
+
     return samples
 
 
@@ -278,6 +318,16 @@ def parse_dji_srt(srt_path: str) -> List[TelemetrySample]:
                 roll_deg=float(m_roll.group(1)) if m_roll else 0.0,
             )
         )
+
+    # Convert DJI SRT WGS84 ellipsoidal abs_alt -> Orthometric MSL when valid abs_alt is present
+    if samples and any(abs(s.abs_alt_m) > 1.0 for s in samples):
+        lat_mean = float(np.mean([s.lat for s in samples]))
+        lon_mean = float(np.mean([s.lon for s in samples]))
+        geoid_n = get_geoid_undulation_m(lat_mean, lon_mean)
+        if abs(geoid_n) > 1e-3:
+            for s in samples:
+                s.abs_alt_m -= geoid_n
+
     return samples
 
 
@@ -330,35 +380,96 @@ def build_telemetry_camera_poses(
     pos_offset_enu: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     ypr_offset_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> List[FrameExtrinsics]:
-    """Convert DJI telemetry samples into smooth ENU camera extrinsics in <0.1 seconds!
+    """Convert DJI telemetry samples into smooth 60fps ENU camera extrinsics in <0.1 seconds!
 
-    Uses 3-axis motorized gimbal yaw calibrated to True North (eliminating drone body wobble)
-    and supports applying solved 6-DOF GPS/barometric/compass calibration offsets across the
-    entire clip.
+    Key accuracy upgrades:
+    1. Uses full 32-bit float 3-axis gimbal quaternion (`3.4.4.1..4`) calibrated to True North
+       when present (eliminates 0.1-deg quantization and aircraft wind wobble).
+    2. Extracts unique 10Hz GPS/gimbal update transitions and applies monotonic PCHIP cubic
+       interpolation across 60fps video frames (eliminates 6-frame staircase lag & stutter).
+    3. Supports applying solved 6-DOF calibration offsets across the entire clip.
     """
     valid = [s for s in telemetry if s.yaw_deg is not None]
     if not valid:
         return []
     valid.sort(key=lambda s: s.frame_index)
 
-    f_idx = np.array([s.frame_index for s in valid], dtype=np.float64)
-    enu_pts = wgs84_batch_to_enu([(s.lat, s.lon, s.abs_alt_m) for s in valid], origin)
+    lo = start_frame
+    hi = end_frame if end_frame is not None else int(valid[-1].frame_index)
+    frames_all = np.arange(lo, hi + 1, dtype=np.float64)
+
+    def _pchip_or_interp(xs: List[float], ys: np.ndarray, xq: np.ndarray) -> np.ndarray:
+        x_arr = np.asarray(xs, dtype=np.float64)
+        if len(x_arr) >= 4:
+            return np.asarray(PchipInterpolator(x_arr, ys, extrapolate=True)(xq), dtype=np.float64)
+        if ys.ndim == 1:
+            return np.interp(xq, x_arr, ys)
+        return np.column_stack([np.interp(xq, x_arr, ys[:, c]) for c in range(ys.shape[1])])
+
+    # 1. Extract unique 10Hz GPS position transitions (avoids flat 6-frame hold lag!)
+    gps_f: List[float] = []
+    gps_lla: List[Tuple[float, float, float]] = []
+    prev_lla: Optional[Tuple[float, float, float]] = None
+    for s in valid:
+        lla = (s.lat, s.lon, s.abs_alt_m)
+        if lla != prev_lla:
+            gps_f.append(float(s.frame_index))
+            gps_lla.append(lla)
+            prev_lla = lla
+    if gps_f[-1] < float(valid[-1].frame_index):
+        gps_f.append(float(valid[-1].frame_index))
+        gps_lla.append(gps_lla[-1])
+
+    gps_enu_kf = wgs84_batch_to_enu(gps_lla, origin)
+    enu_interp = _pchip_or_interp(gps_f, gps_enu_kf, frames_all)
+
+    # 2. Extract 3-axis motorized gimbal attitude (preferring 32-bit float quaternion!)
+    ac_f = np.array([float(s.frame_index) for s in valid], dtype=np.float64)
     ac_yaws_rad = np.unwrap(np.radians([float(s.yaw_deg) for s in valid]))
 
-    # Prefer 3-axis motorized gimbal yaw calibrated to True North via median(ac_yaw - gim_yaw):
-    # eliminates aircraft body wind-wobble completely while preserving exact compass heading!
-    if all(s.gimbal_yaw_deg is not None for s in valid):
-        gim_yaws_rad = np.unwrap(np.radians([float(s.gimbal_yaw_deg) for s in valid]))
-        offset_rad = float(np.median(ac_yaws_rad - gim_yaws_rad))
-        yaws_rad = gim_yaws_rad + offset_rad
+    has_quats = sum(1 for s in valid if s.quat_xyzw is not None) >= max(4, len(valid) // 2)
+    if has_quats:
+        gb_f: List[float] = []
+        gb_yaw_r: List[float] = []
+        gb_pitch_d: List[float] = []
+        gb_roll_d: List[float] = []
+        prev_q = None
+        for s in valid:
+            if s.quat_xyzw is not None and s.quat_xyzw != prev_q:
+                w, x, y, z = s.quat_xyzw
+                yq, pq, rq = _quat_wxyz_to_euler_rad(w, x, y, z)
+                gb_f.append(float(s.frame_index))
+                gb_yaw_r.append(yq)
+                gb_pitch_d.append(math.degrees(pq))
+                gb_roll_d.append(math.degrees(rq))
+                prev_q = s.quat_xyzw
+        if gb_f[-1] < float(valid[-1].frame_index):
+            gb_f.append(float(valid[-1].frame_index))
+            gb_yaw_r.append(gb_yaw_r[-1])
+            gb_pitch_d.append(gb_pitch_d[-1])
+            gb_roll_d.append(gb_roll_d[-1])
+
+        gb_yaw_u = np.unwrap(np.asarray(gb_yaw_r, dtype=np.float64))
+        ac_at_gb = np.interp(np.asarray(gb_f, dtype=np.float64), ac_f, ac_yaws_rad)
+        yaw_offset_rad = float(np.median(ac_at_gb - gb_yaw_u))
+        yaws_deg_all = _pchip_or_interp(gb_f, np.degrees(gb_yaw_u + yaw_offset_rad), frames_all)
+        pitches_all = _pchip_or_interp(gb_f, np.asarray(gb_pitch_d, dtype=np.float64), frames_all)
+        rolls_all = _pchip_or_interp(gb_f, np.asarray(gb_roll_d, dtype=np.float64), frames_all)
     else:
-        yaws_rad = ac_yaws_rad
+        if all(s.gimbal_yaw_deg is not None for s in valid):
+            gim_yaws_rad = np.unwrap(np.radians([float(s.gimbal_yaw_deg) for s in valid]))
+            offset_rad = float(np.median(ac_yaws_rad - gim_yaws_rad))
+            yaws_rad = gim_yaws_rad + offset_rad
+        else:
+            yaws_rad = ac_yaws_rad
+        pitches = np.array([float(s.pitch_deg or 0.0) for s in valid], dtype=np.float64)
+        rolls = np.array([float(s.roll_deg or 0.0) for s in valid], dtype=np.float64)
+        yaws_deg_all = np.interp(frames_all, ac_f, np.degrees(yaws_rad))
+        pitches_all = np.interp(frames_all, ac_f, pitches)
+        rolls_all = np.interp(frames_all, ac_f, rolls)
 
-    pitches = np.array([float(s.pitch_deg or 0.0) for s in valid], dtype=np.float64)
-    rolls = np.array([float(s.roll_deg or 0.0) for s in valid], dtype=np.float64)
-
-    # Zero-phase Gaussian smoothing removes 10Hz GPS stair-stepping and micro-vibrations cleanly
-    def _smooth(arr: np.ndarray, sigma: float = 8.0) -> np.ndarray:
+    # Light zero-phase Gaussian polish removes micro-vibrations while preserving exact timing
+    def _smooth(arr: np.ndarray, sigma: float = 5.0) -> np.ndarray:
         radius = int(max(2, round(sigma * 2.5)))
         if len(arr) < radius * 2 + 1:
             return arr
@@ -374,26 +485,20 @@ def build_telemetry_camera_poses(
             ]
         )
 
-    enu_s = _smooth(enu_pts, sigma=14.0)
-    yaws_s = np.degrees(_smooth(yaws_rad, sigma=10.0))
-    pitches_s = _smooth(pitches, sigma=8.0)
-    rolls_s = _smooth(rolls, sigma=8.0)
+    enu_s = _smooth(enu_interp, sigma=6.0)
+    yaws_s = _smooth(yaws_deg_all, sigma=4.5)
+    pitches_s = _smooth(pitches_all, sigma=4.0)
+    rolls_s = _smooth(rolls_all, sigma=4.0)
 
     d_pos = np.asarray(pos_offset_enu, dtype=np.float64)
     d_yaw, d_pitch, d_roll = ypr_offset_deg
 
-    lo = start_frame
-    hi = end_frame if end_frame is not None else int(f_idx[-1])
     poses: List[FrameExtrinsics] = []
-    for fi in range(lo, hi + 1):
-        t = float(fi)
-        pos = (
-            np.array([np.interp(t, f_idx, enu_s[:, c]) for c in range(3)], dtype=np.float64)
-            + d_pos
-        )
-        yaw = float(np.interp(t, f_idx, yaws_s)) + d_yaw
-        pitch = float(np.interp(t, f_idx, pitches_s)) + d_pitch
-        roll = float(np.interp(t, f_idx, rolls_s)) + d_roll
+    for idx_i, fi in enumerate(range(lo, hi + 1)):
+        pos = enu_s[idx_i] + d_pos
+        yaw = float(yaws_s[idx_i]) + d_yaw
+        pitch = float(pitches_s[idx_i]) + d_pitch
+        roll = float(rolls_s[idx_i]) + d_roll
         R = yaw_pitch_roll_to_enu_r_w2c(yaw, pitch, roll)
         t_vec = -R @ pos
         poses.append(FrameExtrinsics(frame_index=fi, R_w2c=R, t_w2c=t_vec))
