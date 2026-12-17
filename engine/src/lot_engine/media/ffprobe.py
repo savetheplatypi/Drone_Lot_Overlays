@@ -27,6 +27,7 @@ class VideoMetadata:
     has_embedded_dji_telemetry: bool = False
     dji_stream_index: Optional[int] = None
     srt_telemetry_path: Optional[str] = None
+    is_browser_playable: bool = False
 
 
 def find_ffmpeg_binary() -> str:
@@ -108,8 +109,14 @@ def probe_video(video_path: str) -> VideoMetadata:
     # Primary video stream (ignore attached pic mjpeg thumbnails)
     width, height = 1920, 1080
     fps = 29.97
+    is_browser_playable = False
     for line in info.splitlines():
         if "Stream #" in line and "Video:" in line and "attached pic" not in line:
+            lower_line = line.lower()
+            # Chromium natively plays 8-bit H.264 (yuv420p/yuvj420p) with zero proxy needed
+            if "h264" in lower_line and ("yuv420p(" in lower_line or "yuv420p," in lower_line or "yuvj420p" in lower_line):
+                if "10le" not in lower_line and "10be" not in lower_line:
+                    is_browser_playable = True
             m_res = re.search(r",\s*(\d{3,5})x(\d{3,5})(?:[\s,\[])", line)
             if m_res:
                 width = int(m_res.group(1))
@@ -157,4 +164,5 @@ def probe_video(video_path: str) -> VideoMetadata:
         has_embedded_dji_telemetry=dji_stream_idx is not None,
         dji_stream_index=dji_stream_idx,
         srt_telemetry_path=srt_path,
+        is_browser_playable=is_browser_playable,
     )

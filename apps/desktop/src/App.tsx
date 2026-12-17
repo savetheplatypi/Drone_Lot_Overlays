@@ -125,7 +125,19 @@ export const App: React.FC = () => {
         tryInstantTelemetryPreview(videoPath, currOrigin);
       }
 
-      // Generate zero-B-frame proxy so 10-bit 4K HEVC DJI clips play & scrub cleanly
+      // Skip proxy generation completely for browser-native 8-bit H.264 clips!
+      if (meta.isBrowserPlayable) {
+        setProxyVideoPath(videoPath);
+        setProxyLoading(false);
+        setStatusBanner(
+          meta.hasEmbeddedDjiTelemetry
+            ? 'Direct playback ready (zero proxy needed — DJI telemetry detected!)'
+            : 'Direct playback ready (zero proxy needed).'
+        );
+        return;
+      }
+
+      // Generate GPU-accelerated zero-B-frame proxy for 10-bit HEVC clips (cached on disk!)
       generatePreviewProxy(videoPath)
         .then((p) => {
           setProxyVideoPath(p.proxyPath);

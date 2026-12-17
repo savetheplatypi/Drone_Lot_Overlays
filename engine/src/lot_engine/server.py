@@ -188,6 +188,7 @@ def api_probe(req: ProbeRequest) -> Dict[str, Any]:
         "encoder": meta.encoder,
         "hasEmbeddedDjiTelemetry": meta.has_embedded_dji_telemetry,
         "srtTelemetryPath": meta.srt_telemetry_path,
+        "isBrowserPlayable": meta.is_browser_playable,
     }
 
 
@@ -455,17 +456,30 @@ def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
         return {"proxyPath": str(out_mp4), "cached": True}
 
     ffmpeg = find_ffmpeg_binary()
-    # Zero B-frames (-bf 0) + short GOP (-g 15) guarantees instant, artifact-free frame scrubbing
-    for enc_args in [
-        ["-c:v", "h264_nvenc", "-preset", "p2", "-profile:v", "main", "-bf", "0", "-cq", "23", "-g", "15"],
-        ["-c:v", "libopenh264", "-b:v", "8M", "-g", "15"],
-    ]:
+    # Try CUDA hardware decode + NVENC p1 first (~2-3x faster on NVIDIA GPUs for 10-bit 4K HEVC),
+    # then standard NVENC, then commercial-safe OpenH264 CPU fallback.
+    attempts = [
+        (
+            ["-hwaccel", "cuda"],
+            ["-c:v", "h264_nvenc", "-preset", "p1", "-profile:v", "main", "-bf", "0", "-cq", "24", "-g", "15"],
+        ),
+        (
+            [],
+            ["-c:v", "h264_nvenc", "-preset", "p1", "-profile:v", "main", "-bf", "0", "-cq", "24", "-g", "15"],
+        ),
+        (
+            [],
+            ["-c:v", "libopenh264", "-b:v", "8M", "-g", "15"],
+        ),
+    ]
+    for hw_args, enc_args in attempts:
         cmd = [
             ffmpeg,
             "-hide_banner",
             "-loglevel",
             "error",
             "-y",
+            *hw_args,
             "-i",
             req.videoPath,
             "-map",

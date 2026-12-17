@@ -29,6 +29,7 @@ export interface SourceVideoMeta {
   encoder?: string | null;
   hasEmbeddedDjiTelemetry: boolean;
   srtTelemetryPath?: string | null;
+  isBrowserPlayable?: boolean;
 }
 
 export interface CameraIntrinsics {

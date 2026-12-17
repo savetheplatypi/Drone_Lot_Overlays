@@ -148,6 +148,23 @@ export class GeospatialScene {
     return this.renderer.domElement;
   }
 
+  /**
+   * Project an ENU 3D world point (in lot/terrain coordinates, including manual nudge)
+   * into normalized viewport coordinates [0..1, 0..1] for persistent UI landmark pins.
+   */
+  public projectEnuToNormalized(
+    enu: [number, number, number]
+  ): { x: number; y: number; visible: boolean } {
+    const pt = new THREE.Vector3(enu[0], enu[1], enu[2]).applyMatrix4(this.worldGroup.matrixWorld);
+    const ndc = pt.project(this.camera);
+    const visible = ndc.z >= -1 && ndc.z <= 1;
+    return {
+      x: ndc.x * 0.5 + 0.5,
+      y: -ndc.y * 0.5 + 0.5,
+      visible,
+    };
+  }
+
   public dispose(): void {
     this.lotLayer.dispose();
     this.labelLayer.dispose();

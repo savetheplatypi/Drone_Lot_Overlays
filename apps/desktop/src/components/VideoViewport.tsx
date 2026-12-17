@@ -1,9 +1,52 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crosshair, Eye, EyeOff, Film, Loader2, Sparkles } from 'lucide-react';
-import type { CameraFramePose } from '@shared/schema/project.schema';
+import { Crosshair, Eye, EyeOff, Film, Loader2, MapPin, Sparkles } from 'lucide-react';
+import type { CameraFramePose, Wgs84Origin } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import { GeospatialScene } from '../three/GeospatialScene';
 import { getFrameExtractUrl, getStreamMediaUrl } from '../services/sidecarClient';
+
+const WGS84_A = 6378137.0;
+const WGS84_F = 1.0 / 298.257223563;
+const WGS84_E2 = WGS84_F * (2.0 - WGS84_F);
+
+function wgs84ToEcef(latDeg: number, lonDeg: number, altM: number): [number, number, number] {
+  const lat = (latDeg * Math.PI) / 180;
+  const lon = (lonDeg * Math.PI) / 180;
+  const sinLat = Math.sin(lat);
+  const cosLat = Math.cos(lat);
+  const sinLon = Math.sin(lon);
+  const cosLon = Math.cos(lon);
+  const n = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+  return [
+    (n + altM) * cosLat * cosLon,
+    (n + altM) * cosLat * sinLon,
+    (n * (1 - WGS84_E2) + altM) * sinLat,
+  ];
+}
+
+function wgs84ToEnuLocal(
+  latDeg: number,
+  lonDeg: number,
+  altM: number,
+  origin: Wgs84Origin
+): [number, number, number] {
+  const p = wgs84ToEcef(latDeg, lonDeg, altM);
+  const o = wgs84ToEcef(origin.lat, origin.lon, origin.altMeters);
+  const dx = p[0] - o[0];
+  const dy = p[1] - o[1];
+  const dz = p[2] - o[2];
+  const lat0 = (origin.lat * Math.PI) / 180;
+  const lon0 = (origin.lon * Math.PI) / 180;
+  const sinLat = Math.sin(lat0);
+  const cosLat = Math.cos(lat0);
+  const sinLon = Math.sin(lon0);
+  const cosLon = Math.cos(lon0);
+  return [
+    -sinLon * dx + cosLon * dy,
+    -sinLat * cosLon * dx - sinLat * sinLon * dy + cosLat * dz,
+    cosLat * cosLon * dx + cosLat * sinLon * dy + sinLat * dz,
+  ];
+}
 
 function findPoseForFrame(frames: CameraFramePose[], frameIndex: number): CameraFramePose | null {
   if (!frames.length) return null;
@@ -22,6 +65,16 @@ function findPoseForFrame(frames: CameraFramePose[], frameIndex: number): Camera
     }
   }
   return best;
+}
+
+interface ProjectedPin {
+  id: string;
+  globalIndex: number;
+  leftPct: number;
+  topPct: number;
+  isCurrentFrameAnchor: boolean;
+  pixelX: number;
+  pixelY: number;
 }
 
 export const VideoViewport: React.FC = () => {
@@ -48,13 +101,16 @@ export const VideoViewport: React.FC = () => {
   const showOverlayRef = useRef(true);
 
   const [showOverlay, setShowOverlay] = useState(true);
+  const [showPins, setShowPins] = useState(true);
   const [checkerboardAlpha, setCheckerboardAlpha] = useState(false);
   const [viewportBox, setViewportBox] = useState({ width: 960, height: 540 });
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [posterUrl, setPosterUrl] = useState<string | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
+  const [projectedPins, setProjectedPins] = useState<ProjectedPin[]>([]);
 
   const videoMeta = project.sourceVideo;
+  const hasVideo = Boolean(videoMeta);
   const track = project.cameraTrack;
 
   useEffect(() => {
@@ -76,7 +132,7 @@ export const VideoViewport: React.FC = () => {
     };
   }, [videoMeta?.path]);
 
-  // Stream ONLY the seek-friendly zero-B-frame proxy via proper HTTP 206 byte-range endpoint
+  // Stream proxy (or native 8-bit H.264 clip) via proper HTTP 206 byte-range endpoint
   useEffect(() => {
     if (!proxyVideoPath) {
       setStreamUrl(null);
@@ -117,22 +173,29 @@ export const VideoViewport: React.FC = () => {
     return () => ro.disconnect();
   }, [videoMeta]);
 
-  // Initialize Three.js GeospatialScene once canvas mounts
+  // CRITICAL FIX: Initialize Three.js GeospatialScene whenever the video canvas mounts!
   useEffect(() => {
+    if (!hasVideo) return;
     const canvas = webglCanvasRef.current;
     if (!canvas) return;
+
     const gs = new GeospatialScene(canvas, viewportBox.width, viewportBox.height);
+    const st = useProjectStore.getState();
+    gs.syncContent(st.project.lots, st.project.labels);
     sceneRef.current = gs;
+
     return () => {
       gs.dispose();
       sceneRef.current = null;
     };
-  }, []);
+  }, [hasVideo]);
 
   // Resize WebGL & Callout canvas cleanly
   useEffect(() => {
     if (sceneRef.current) {
       sceneRef.current.resize(viewportBox.width, viewportBox.height);
+      const st = useProjectStore.getState();
+      sceneRef.current.syncContent(st.project.lots, st.project.labels);
     }
     if (calloutCanvasRef.current) {
       calloutCanvasRef.current.width = viewportBox.width;
@@ -144,7 +207,7 @@ export const VideoViewport: React.FC = () => {
   useEffect(() => {
     if (!sceneRef.current) return;
     sceneRef.current.syncContent(project.lots, project.labels);
-  }, [project.lots, project.labels, viewportBox]);
+  }, [project.lots, project.labels, hasVideo]);
 
   // Control play / pause cleanly
   useEffect(() => {
@@ -171,6 +234,7 @@ export const VideoViewport: React.FC = () => {
   useEffect(() => {
     let raf = 0;
     let lastReportedFrame = -1;
+    let lastPinSignature = '';
 
     const tick = () => {
       const st = useProjectStore.getState();
@@ -187,7 +251,6 @@ export const VideoViewport: React.FC = () => {
         }
         if (activeFrame !== lastReportedFrame) {
           lastReportedFrame = activeFrame;
-          // Pass isUserSeek=false so we never trigger a feedback seek on <video>
           st.setCurrentFrame(activeFrame, false);
         }
       }
@@ -202,6 +265,55 @@ export const VideoViewport: React.FC = () => {
           if (pose) {
             gs.applyCameraPose(pose);
             gs.renderFrame(activeFrame, st.project.lots, st.project.labels, calloutCtx);
+
+            // Project ALL landmarks into 3D screen space so they stay visible on EVERY frame!
+            if (vMeta && trk.landmarks.length > 0 && st.project.originWgs84) {
+              const nextPins: ProjectedPin[] = [];
+              for (let idx = 0; idx < trk.landmarks.length; idx++) {
+                const lm = trk.landmarks[idx];
+                const isAnchor = Math.abs(lm.frameIndex - activeFrame) <= 1;
+                if (isAnchor) {
+                  nextPins.push({
+                    id: lm.id,
+                    globalIndex: idx,
+                    leftPct: (lm.pixelX / vMeta.width) * 100,
+                    topPct: (lm.pixelY / vMeta.height) * 100,
+                    isCurrentFrameAnchor: true,
+                    pixelX: lm.pixelX,
+                    pixelY: lm.pixelY,
+                  });
+                } else {
+                  const enu = wgs84ToEnuLocal(
+                    lm.lat,
+                    lm.lon,
+                    lm.altMeters,
+                    st.project.originWgs84
+                  );
+                  const proj = gs.projectEnuToNormalized(enu);
+                  if (proj.visible && proj.x >= -0.05 && proj.x <= 1.05 && proj.y >= -0.05 && proj.y <= 1.05) {
+                    nextPins.push({
+                      id: lm.id,
+                      globalIndex: idx,
+                      leftPct: proj.x * 100,
+                      topPct: proj.y * 100,
+                      isCurrentFrameAnchor: false,
+                      pixelX: proj.x * vMeta.width,
+                      pixelY: proj.y * vMeta.height,
+                    });
+                  }
+                }
+              }
+              const sig = nextPins
+                .map((p) => `${p.id}:${p.leftPct.toFixed(1)},${p.topPct.toFixed(1)},${p.isCurrentFrameAnchor ? 1 : 0}`)
+                .join('|');
+              if (sig !== lastPinSignature) {
+                lastPinSignature = sig;
+                setProjectedPins(nextPins);
+              }
+            } else if (lastPinSignature !== '') {
+              lastPinSignature = '';
+              setProjectedPins([]);
+            }
           }
         } else {
           const glCanvas = gs.getDomElement();
@@ -237,7 +349,7 @@ export const VideoViewport: React.FC = () => {
     });
   };
 
-  // Pointer drag handlers for moving placed landmark pins pixel-by-pixel on the drone video
+  // Pointer drag handlers for moving any landmark pin pixel-by-pixel on ANY frame
   const handlePinPointerDown = (e: React.PointerEvent, pinId: string) => {
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -262,11 +374,6 @@ export const VideoViewport: React.FC = () => {
     e.stopPropagation();
     setDraggingPinId(null);
   };
-
-  const frameLandmarks =
-    track?.landmarks
-      .map((lm, idx) => ({ lm, globalIndex: idx }))
-      .filter(({ lm }) => Math.abs(lm.frameIndex - currentFrame) <= 3) ?? [];
 
   return (
     <div className="relative flex flex-col flex-1 bg-[#0a0c10] overflow-hidden">
@@ -301,6 +408,18 @@ export const VideoViewport: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowPins((v) => !v)}
+            className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
+              showPins
+                ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                : 'bg-surface border-border text-slate-400 hover:bg-slate-800'
+            }`}
+            title="Show/hide 3D landmark pins in viewport (never rendered in exports)"
+          >
+            <MapPin className="w-3 h-3" />
+            Pins
+          </button>
           <button
             onClick={() => setCheckerboardAlpha((v) => !v)}
             className={`px-2 py-1 rounded text-[11px] border transition ${
@@ -402,7 +521,7 @@ export const VideoViewport: React.FC = () => {
             {proxyLoading && (
               <div className="absolute top-3 left-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/75 border border-slate-700 text-xs text-slate-200 backdrop-blur">
                 <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
-                Optimizing smooth 60fps preview proxy...
+                Optimizing GPU 60fps proxy (cached for instant reopen)...
               </div>
             )}
 
@@ -422,35 +541,36 @@ export const VideoViewport: React.FC = () => {
               className="absolute inset-0 w-full h-full pointer-events-none"
             />
 
-            {/* Draggable Landmark Pins Overlay */}
-            {frameLandmarks.map(({ lm, globalIndex }) => {
-              const leftPct = (lm.pixelX / videoMeta.width) * 100;
-              const topPct = (lm.pixelY / videoMeta.height) * 100;
-              const isDragging = draggingPinId === lm.id;
-              return (
-                <div
-                  key={lm.id}
-                  onPointerDown={(e) => handlePinPointerDown(e, lm.id)}
-                  onPointerMove={(e) => handlePinPointerMove(e, lm.id)}
-                  onPointerUp={(e) => handlePinPointerUp(e, lm.id)}
-                  style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                  title={`Drag Pin #${globalIndex + 1} to fine-tune (${Math.round(lm.pixelX)}, ${Math.round(lm.pixelY)})`}
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 cursor-grab active:cursor-grabbing select-none ${
-                    isDragging ? 'scale-125' : 'hover:scale-110'
-                  } transition-transform`}
-                >
+            {/* Persistent 3D-Projected Draggable Landmark Pins (UI-only, never exported!) */}
+            {showPins &&
+              projectedPins.map((pin) => {
+                const isDragging = draggingPinId === pin.id;
+                return (
                   <div
-                    className={`w-6 h-6 rounded-full border-2 shadow-lg flex items-center justify-center text-[10px] font-bold ${
-                      isDragging
-                        ? 'border-white bg-red-500 text-white ring-4 ring-red-500/40'
-                        : 'border-white bg-amber-400 text-black'
-                    }`}
+                    key={pin.id}
+                    onPointerDown={(e) => handlePinPointerDown(e, pin.id)}
+                    onPointerMove={(e) => handlePinPointerMove(e, pin.id)}
+                    onPointerUp={(e) => handlePinPointerUp(e, pin.id)}
+                    style={{ left: `${pin.leftPct}%`, top: `${pin.topPct}%` }}
+                    title={`Pin #${pin.globalIndex + 1} (${pin.isCurrentFrameAnchor ? 'anchored here' : '3D projected'}) — drag to reposition`}
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 cursor-grab active:cursor-grabbing select-none ${
+                      isDragging ? 'scale-125' : 'hover:scale-110'
+                    } transition-transform`}
                   >
-                    {globalIndex + 1}
+                    <div
+                      className={`w-6 h-6 rounded-full border-2 shadow-lg flex items-center justify-center text-[10px] font-bold ${
+                        isDragging
+                          ? 'border-white bg-red-500 text-white ring-4 ring-red-500/40'
+                          : pin.isCurrentFrameAnchor
+                            ? 'border-white bg-amber-400 text-black'
+                            : 'border-amber-300 bg-black/65 text-amber-200'
+                      }`}
+                    >
+                      {pin.globalIndex + 1}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         )}
       </div>
