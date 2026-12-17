@@ -100,6 +100,10 @@ export interface AppState {
   clearLandmarks: () => void;
   updateManualNudge: (patch: Partial<ManualNudge>) => void;
   resetManualNudge: () => void;
+  setTrackSmoothing: (strength: number) => void;
+  /** Monotonic trigger to request auto-solving alignment after dragging a landmark pin */
+  pinAutoSolveNonce: number;
+  requestPinAutoSolve: () => void;
 
   // Settings & Fonts
   updateMapSettings: (patch: Partial<MapProviderSettings>) => void;
@@ -121,6 +125,7 @@ export const useProjectStore = create<AppState>((set) => ({
   selectedLotId: null,
   selectedLabelId: null,
   pendingLandmark: null,
+  pinAutoSolveNonce: 0,
   inspectorTab: 'align',
   trackProgress: { active: false, progress: 0, message: '' },
   availableFonts: ['Georgia', 'Times New Roman', 'Garamond', 'Segoe UI', 'Arial', 'Helvetica Neue'],
@@ -347,6 +352,20 @@ export const useProjectStore = create<AppState>((set) => ({
         },
       };
     }),
+  setTrackSmoothing: (strength) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            smoothingStrength: Math.max(0, Math.min(1, strength)),
+          },
+        },
+      };
+    }),
+  requestPinAutoSolve: () => set((s) => ({ pinAutoSolveNonce: s.pinAutoSolveNonce + 1 })),
 
   updateMapSettings: (patch) =>
     set((s) => ({

@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crosshair, Eye, EyeOff, Film, Loader2, MapPin, Mountain, Sparkles } from 'lucide-react';
-import type { CameraFramePose, Wgs84Origin } from '@shared/schema/project.schema';
+import * as THREE from 'three';
+import { Crosshair, Eye, EyeOff, Film, Loader2, MapPin, Mountain, Move, Sparkles } from 'lucide-react';
+import type { Wgs84Origin } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import { GeospatialScene } from '../three/GeospatialScene';
+import { getSmoothedPoseForFrame } from '../three/poseSmoothing';
 import type { TopoContourLine } from '../three/TopoContourLayer';
 import {
   fetchTopoContours,
@@ -53,25 +55,6 @@ function wgs84ToEnuLocal(
   ];
 }
 
-function findPoseForFrame(frames: CameraFramePose[], frameIndex: number): CameraFramePose | null {
-  if (!frames.length) return null;
-  const firstIdx = frames[0].frameIndex;
-  const guess = frameIndex - firstIdx;
-  if (guess >= 0 && guess < frames.length && frames[guess].frameIndex === frameIndex) {
-    return frames[guess];
-  }
-  let best = frames[0];
-  let bestDist = Math.abs(frames[0].frameIndex - frameIndex);
-  for (let i = 1; i < frames.length; i++) {
-    const d = Math.abs(frames[i].frameIndex - frameIndex);
-    if (d < bestDist) {
-      best = frames[i];
-      bestDist = d;
-    }
-  }
-  return best;
-}
-
 interface ProjectedPin {
   id: string;
   globalIndex: number;
@@ -94,6 +77,8 @@ export const VideoViewport: React.FC = () => {
     setIsPlaying,
     addLandmark,
     updateLandmark,
+    updateManualNudge,
+    requestPinAutoSolve,
     setPendingLandmark,
   } = useProjectStore();
 
@@ -108,6 +93,7 @@ export const VideoViewport: React.FC = () => {
   const [showOverlay, setShowOverlay] = useState(true);
   const [showPins, setShowPins] = useState(true);
   const [showTopo, setShowTopo] = useState(false);
+  const [moveLotMode, setMoveLotMode] = useState(false);
   const [topoContours, setTopoContours] = useState<TopoContourLine[]>([]);
   const [topoLoading, setTopoLoading] = useState(false);
   const [checkerboardAlpha, setCheckerboardAlpha] = useState(false);
@@ -116,6 +102,17 @@ export const VideoViewport: React.FC = () => {
   const [posterUrl, setPosterUrl] = useState<string | null>(null);
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const [projectedPins, setProjectedPins] = useState<ProjectedPin[]>([]);
+  const lotDragRef = useRef<{
+    startX: number;
+    startY: number;
+    startOffset: [number, number, number];
+    startRot: [number, number, number];
+    startScale: number;
+    camRight: THREE.Vector3;
+    camUp: THREE.Vector3;
+    metersPerPxX: number;
+    metersPerPxY: number;
+  } | null>(null);
 
   const videoMeta = project.sourceVideo;
   const hasVideo = Boolean(videoMeta);
@@ -313,7 +310,11 @@ export const VideoViewport: React.FC = () => {
         if (showOverlayRef.current && trk && trk.frames.length > 0) {
           gs.applyIntrinsics(trk.intrinsics);
           gs.applyManualNudge(trk.manualNudge);
-          const pose = findPoseForFrame(trk.frames, activeFrame);
+          const pose = getSmoothedPoseForFrame(
+            trk.frames,
+            activeFrame,
+            trk.smoothingStrength ?? 0.35
+          );
           if (pose) {
             gs.applyCameraPose(pose);
             gs.renderFrame(activeFrame, st.project.lots, st.project.labels, calloutCtx);
@@ -425,6 +426,92 @@ export const VideoViewport: React.FC = () => {
     if (draggingPinId !== pinId) return;
     e.stopPropagation();
     setDraggingPinId(null);
+    // Automatically re-solve 3D alignment when user finishes dragging a pin!
+    if ((useProjectStore.getState().project.cameraTrack?.landmarks.length ?? 0) >= 3) {
+      requestPinAutoSolve();
+    }
+  };
+
+  // Direct 1-to-1 mouse drag to reposition the entire 3D Lot directly on the mountainside
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!moveLotMode || pendingLandmark || draggingPinId || !track || !sceneRef.current) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const gs = sceneRef.current;
+
+    // Determine lot centroid depth from camera for exact 1-to-1 screen-space gliding
+    const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
+    const centroid = primaryLot
+      ? new THREE.Vector3(
+          primaryLot.centroidEnu[0],
+          primaryLot.centroidEnu[1],
+          primaryLot.centroidEnu[2]
+        ).applyMatrix4(gs.worldGroup.matrixWorld)
+      : new THREE.Vector3(0, 0, 0);
+
+    const depth = Math.max(20, gs.camera.position.distanceTo(centroid));
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(gs.camera.quaternion).normalize();
+    const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(gs.camera.quaternion).normalize();
+
+    const intr = track.intrinsics;
+    const metersPerPxX = ((intr.width / intr.fx) * depth) / Math.max(1, rect.width);
+    const metersPerPxY = ((intr.height / intr.fy) * depth) / Math.max(1, rect.height);
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    lotDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      startOffset: [...track.manualNudge.offsetEnu],
+      startRot: [...track.manualNudge.rotationDeg],
+      startScale: track.manualNudge.scale,
+      camRight,
+      camUp,
+      metersPerPxX,
+      metersPerPxY,
+    };
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = lotDragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+
+    if (e.shiftKey) {
+      // Shift + Drag scales the 3D lot smoothly
+      const nextScale = Math.max(0.4, Math.min(2.0, drag.startScale * (1 + dx * 0.003)));
+      updateManualNudge({ scale: nextScale });
+      return;
+    }
+    if (e.altKey) {
+      // Alt + Drag fine-rotates Yaw
+      const nextRot: [number, number, number] = [
+        drag.startRot[0],
+        drag.startRot[1],
+        Math.max(-35, Math.min(35, drag.startRot[2] + dx * 0.08)),
+      ];
+      updateManualNudge({ rotationDeg: nextRot });
+      return;
+    }
+
+    const moveRight = dx * drag.metersPerPxX;
+    const moveUp = -dy * drag.metersPerPxY;
+    const delta = new THREE.Vector3()
+      .addScaledVector(drag.camRight, moveRight)
+      .addScaledVector(drag.camUp, moveUp);
+
+    updateManualNudge({
+      offsetEnu: [
+        drag.startOffset[0] + delta.x,
+        drag.startOffset[1] + delta.y,
+        drag.startOffset[2] + delta.z,
+      ],
+    });
+  };
+
+  const handleStagePointerUp = () => {
+    lotDragRef.current = null;
   };
 
   return (
@@ -460,6 +547,19 @@ export const VideoViewport: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            disabled={!track}
+            onClick={() => setMoveLotMode((v) => !v)}
+            className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition disabled:opacity-40 ${
+              moveLotMode
+                ? 'bg-red-600 border-red-400 text-white font-semibold'
+                : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
+            }`}
+            title="Grab & drag the red 3D lot directly on screen (Shift+Drag = Scale, Alt+Drag = Rotate Yaw)"
+          >
+            <Move className="w-3 h-3" />
+            Move Lot
+          </button>
           <button
             disabled={!project.originWgs84}
             onClick={() => setShowTopo((v) => !v)}
@@ -548,6 +648,9 @@ export const VideoViewport: React.FC = () => {
           <div
             ref={stageRef}
             onClick={handleViewportClick}
+            onPointerDown={handleStagePointerDown}
+            onPointerMove={handleStagePointerMove}
+            onPointerUp={handleStagePointerUp}
             style={{
               width: viewportBox.width,
               height: viewportBox.height,
@@ -558,7 +661,11 @@ export const VideoViewport: React.FC = () => {
               backgroundPosition: checkerboardAlpha ? '0 0, 0 10px, 10px -10px, -10px 0px' : undefined,
             }}
             className={`relative rounded overflow-hidden shadow-2xl border border-slate-800 bg-black ${
-              pendingLandmark ? 'cursor-crosshair ring-2 ring-amber-400' : ''
+              pendingLandmark
+                ? 'cursor-crosshair ring-2 ring-amber-400'
+                : moveLotMode
+                  ? 'cursor-move ring-2 ring-red-500/70'
+                  : ''
             }`}
           >
             {/* Instant Frame 0 Poster (shows immediately while proxy encodes so never black!) */}

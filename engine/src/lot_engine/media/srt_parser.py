@@ -30,9 +30,10 @@ class TelemetrySample:
     abs_alt_m: float
     rel_alt_m: Optional[float] = None
     focal_len_mm: Optional[float] = None
-    yaw_deg: Optional[float] = None     # True North heading (deg, clockwise from North: E=+90, W=-90)
-    pitch_deg: Optional[float] = None   # Gimbal pitch (deg, 0=horizon, negative=down)
-    roll_deg: Optional[float] = None    # Gimbal roll (deg, 0=level)
+    yaw_deg: Optional[float] = None        # True North heading (deg, clockwise from North: E=+90, W=-90)
+    gimbal_yaw_deg: Optional[float] = None # 3-axis motorized gimbal stabilized yaw (zero body wobble!)
+    pitch_deg: Optional[float] = None      # Gimbal pitch (deg, 0=horizon, negative=down)
+    roll_deg: Optional[float] = None       # Gimbal roll (deg, 0=level)
     quat_xyzw: Optional[Tuple[float, float, float, float]] = None
 
 
@@ -176,9 +177,10 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
                             if isinstance(ac_yaw_raw, int)
                             else None
                         )
-                        # Gimbal stabilized pitch & roll (tenths of degree, signed int64)
+                        # Gimbal stabilized pitch, roll, AND yaw (3-axis gimbal removes drone body wobble!)
                         g_pitch_raw = leaves.get("3.4.3.1")
                         g_roll_raw = leaves.get("3.4.3.2")
+                        g_yaw_raw = leaves.get("3.4.3.3")
                         pitch_deg = (
                             _to_signed_int64(int(g_pitch_raw)) / 10.0
                             if isinstance(g_pitch_raw, int)
@@ -188,6 +190,11 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
                             _to_signed_int64(int(g_roll_raw)) / 10.0
                             if isinstance(g_roll_raw, int)
                             else 0.0
+                        )
+                        gimbal_yaw_deg = (
+                            _to_signed_int64(int(g_yaw_raw)) / 10.0
+                            if isinstance(g_yaw_raw, int)
+                            else None
                         )
 
                         q1, q2, q3, q4 = (
@@ -209,6 +216,7 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
                                 abs_alt_m=float(alt_m),
                                 rel_alt_m=rel_m,
                                 yaw_deg=yaw_deg,
+                                gimbal_yaw_deg=gimbal_yaw_deg,
                                 pitch_deg=pitch_deg,
                                 roll_deg=roll_deg,
                                 quat_xyzw=quat,
@@ -332,29 +340,41 @@ def build_telemetry_camera_poses(
 
     f_idx = np.array([s.frame_index for s in valid], dtype=np.float64)
     enu_pts = wgs84_batch_to_enu([(s.lat, s.lon, s.abs_alt_m) for s in valid], origin)
-    yaws_rad = np.unwrap(np.radians([float(s.yaw_deg) for s in valid]))
+    ac_yaws_rad = np.unwrap(np.radians([float(s.yaw_deg) for s in valid]))
+
+    # Prefer 3-axis motorized gimbal yaw calibrated to True North via median(ac_yaw - gim_yaw):
+    # eliminates aircraft body wind-wobble completely while preserving exact compass heading!
+    if all(s.gimbal_yaw_deg is not None for s in valid):
+        gim_yaws_rad = np.unwrap(np.radians([float(s.gimbal_yaw_deg) for s in valid]))
+        offset_rad = float(np.median(ac_yaws_rad - gim_yaws_rad))
+        yaws_rad = gim_yaws_rad + offset_rad
+    else:
+        yaws_rad = ac_yaws_rad
+
     pitches = np.array([float(s.pitch_deg or 0.0) for s in valid], dtype=np.float64)
     rolls = np.array([float(s.roll_deg or 0.0) for s in valid], dtype=np.float64)
 
-    # Light moving-average smoothing (window ~11 frames = 0.18s) to remove 10Hz GPS stair-stepping
-    def _smooth(arr: np.ndarray, win: int = 15) -> np.ndarray:
-        if len(arr) < win:
+    # Zero-phase Gaussian smoothing removes 10Hz GPS stair-stepping and micro-vibrations cleanly
+    def _smooth(arr: np.ndarray, sigma: float = 8.0) -> np.ndarray:
+        radius = int(max(2, round(sigma * 2.5)))
+        if len(arr) < radius * 2 + 1:
             return arr
-        kernel = np.ones(win, dtype=np.float64) / win
-        pad = win // 2
+        x = np.arange(-radius, radius + 1, dtype=np.float64)
+        kernel = np.exp(-0.5 * (x / sigma) ** 2)
+        kernel /= kernel.sum()
         if arr.ndim == 1:
-            return np.convolve(np.pad(arr, pad, mode="edge"), kernel, mode="valid")
+            return np.convolve(np.pad(arr, radius, mode="edge"), kernel, mode="valid")
         return np.column_stack(
             [
-                np.convolve(np.pad(arr[:, c], pad, mode="edge"), kernel, mode="valid")
+                np.convolve(np.pad(arr[:, c], radius, mode="edge"), kernel, mode="valid")
                 for c in range(arr.shape[1])
             ]
         )
 
-    enu_s = _smooth(enu_pts, win=21)
-    yaws_s = np.degrees(_smooth(yaws_rad, win=15))
-    pitches_s = _smooth(pitches, win=11)
-    rolls_s = _smooth(rolls, win=11)
+    enu_s = _smooth(enu_pts, sigma=14.0)
+    yaws_s = np.degrees(_smooth(yaws_rad, sigma=10.0))
+    pitches_s = _smooth(pitches, sigma=8.0)
+    rolls_s = _smooth(rolls, sigma=8.0)
 
     lo = start_frame
     hi = end_frame if end_frame is not None else int(f_idx[-1])

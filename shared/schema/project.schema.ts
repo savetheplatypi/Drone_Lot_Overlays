@@ -82,6 +82,8 @@ export interface CameraTrackData {
   frames: CameraFramePose[];
   landmarks: LandmarkCorrespondence[];
   manualNudge: ManualNudge;
+  /** Real-time zero-phase Gaussian stabilization strength [0..1] */
+  smoothingStrength?: number;
   reprojectionErrorPx?: number | null;
   telemetryScaleMeters?: number | null;
 }

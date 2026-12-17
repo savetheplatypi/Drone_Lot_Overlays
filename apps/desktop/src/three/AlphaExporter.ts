@@ -1,8 +1,4 @@
-import type {
-  CameraFramePose,
-  ExportCodecPreset,
-  LotProject,
-} from '@shared/schema/project.schema';
+import type { ExportCodecPreset, LotProject } from '@shared/schema/project.schema';
 import {
   abortAlphaExport,
   finishAlphaExport,
@@ -10,6 +6,7 @@ import {
   startAlphaExport,
 } from '../services/sidecarClient';
 import { GeospatialScene } from './GeospatialScene';
+import { getSmoothedPoseForFrame } from './poseSmoothing';
 
 export interface AlphaExportOptions {
   project: LotProject;
@@ -19,27 +16,6 @@ export interface AlphaExportOptions {
   endFrame: number;
   onProgress?: (pct: number, currentFrame: number, totalFrames: number) => void;
   signal?: AbortSignal;
-}
-
-function findPoseForFrame(frames: CameraFramePose[], frameIndex: number): CameraFramePose | null {
-  if (!frames.length) return null;
-  // Direct lookup fast-path
-  const firstIdx = frames[0].frameIndex;
-  const guess = frameIndex - firstIdx;
-  if (guess >= 0 && guess < frames.length && frames[guess].frameIndex === frameIndex) {
-    return frames[guess];
-  }
-  // Nearest frame fallback
-  let best = frames[0];
-  let bestDist = Math.abs(frames[0].frameIndex - frameIndex);
-  for (let i = 1; i < frames.length; i++) {
-    const d = Math.abs(frames[i].frameIndex - frameIndex);
-    if (d < bestDist) {
-      best = frames[i];
-      bestDist = d;
-    }
-  }
-  return best;
 }
 
 /**
@@ -99,7 +75,7 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
       }
 
       const fIdx = startFrame + i;
-      const pose = findPoseForFrame(track.frames, fIdx);
+      const pose = getSmoothedPoseForFrame(track.frames, fIdx, track.smoothingStrength ?? 0.35);
       if (pose) {
         scene.applyCameraPose(pose);
       }

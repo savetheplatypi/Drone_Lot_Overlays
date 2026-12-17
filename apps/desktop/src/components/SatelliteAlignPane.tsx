@@ -52,6 +52,7 @@ export const SatelliteAlignPane: React.FC = () => {
     activeTrackJobId,
     currentFrame,
     pendingLandmark,
+    pinAutoSolveNonce,
     setPendingLandmark,
     updateLandmark,
     setLandmarks,
@@ -60,6 +61,8 @@ export const SatelliteAlignPane: React.FC = () => {
     setCameraTrack,
     updateManualNudge,
     resetManualNudge,
+    setTrackSmoothing,
+    requestPinAutoSolve,
   } = useProjectStore();
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -234,6 +237,9 @@ export const SatelliteAlignPane: React.FC = () => {
         } catch {
           // Keep existing elevation if offline
         }
+        if ((useProjectStore.getState().project.cameraTrack?.landmarks.length ?? 0) >= 3) {
+          requestPinAutoSolve();
+        }
       });
 
       markersRef.current.push(marker);
@@ -323,32 +329,42 @@ export const SatelliteAlignPane: React.FC = () => {
   };
 
   const handleSolveAlignment = async () => {
-    if (!track || !project.originWgs84 || track.landmarks.length < 3) return;
+    const st = useProjectStore.getState();
+    const curTrack = st.project.cameraTrack;
+    const curOrigin = st.project.originWgs84;
+    if (!curTrack || !curOrigin || curTrack.landmarks.length < 3) return;
     setSolving(true);
     setSolveError(null);
     try {
       const res = await solveLandmarkAlignment({
-        jobId: activeTrackJobId ?? undefined,
-        originWgs84: project.originWgs84,
-        intrinsics: track.intrinsics,
-        sfmFrames: track.sfmFrames && track.sfmFrames.length ? track.sfmFrames : track.frames,
-        landmarks: track.landmarks,
-        demProvider: project.mapSettings.demProvider,
-        mapboxToken: project.mapSettings.mapboxToken,
+        jobId: st.activeTrackJobId ?? undefined,
+        originWgs84: curOrigin,
+        intrinsics: curTrack.intrinsics,
+        sfmFrames:
+          curTrack.sfmFrames && curTrack.sfmFrames.length ? curTrack.sfmFrames : curTrack.frames,
+        landmarks: curTrack.landmarks,
+        demProvider: st.project.mapSettings.demProvider,
+        mapboxToken: st.project.mapSettings.mapboxToken,
       });
       setCameraTrack({
-        ...track,
+        ...curTrack,
         status: 'geo_aligned',
         reprojectionErrorPx: res.reprojectionErrorPx,
         frames: res.frames,
       });
-      setStatusMsg(`3D Alignment locked (${res.reprojectionErrorPx.toFixed(2)}px RMSE).`);
+      setStatusMsg(`3D Alignment updated (${res.reprojectionErrorPx.toFixed(2)}px RMSE).`);
     } catch (err) {
       setSolveError(err instanceof Error ? err.message : String(err));
     } finally {
       setSolving(false);
     }
   };
+
+  // Automatically re-solve alignment whenever a landmark pin finishes being dragged!
+  useEffect(() => {
+    if (pinAutoSolveNonce === 0) return;
+    handleSolveAlignment();
+  }, [pinAutoSolveNonce]);
 
   return (
     <div className="flex flex-col h-full text-xs">
@@ -381,16 +397,42 @@ export const SatelliteAlignPane: React.FC = () => {
           {project.sourceVideo &&
             (project.sourceVideo.hasEmbeddedDjiTelemetry ||
               project.sourceVideo.srtTelemetryPath) && (
-              <button
-                disabled={snappingTelem}
-                onClick={handleSnapToTelemetry}
-                className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 font-semibold text-white transition"
-                title="Recompute clean 3D camera poses directly from DJI GPS + compass yaw + gimbal pitch/roll"
-              >
-                <Compass className="w-3.5 h-3.5" />
-                {snappingTelem ? 'Snapping to DJI Telemetry...' : 'Snap Track to DJI Telemetry (0.2s)'}
-              </button>
-            )}
+            <button
+              disabled={snappingTelem}
+              onClick={handleSnapToTelemetry}
+              className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 font-semibold text-white transition"
+              title="Recompute clean 3D camera poses directly from DJI GPS + 3-axis gimbal stabilized yaw/pitch/roll"
+            >
+              <Compass className="w-3.5 h-3.5" />
+              {snappingTelem ? 'Snapping to DJI Telemetry...' : 'Snap Track to DJI Telemetry (0.2s)'}
+            </button>
+          )}
+
+          {/* Live Real-Time Camera Track Stabilization / Smoothing Slider */}
+          {track && (
+            <div className="p-2.5 rounded bg-surface border border-border space-y-1.5">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-200 font-medium">Track Stabilization / Smoothing</span>
+                <span className="font-mono text-emerald-300">
+                  {Math.round((track.smoothingStrength ?? 0.35) * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={track.smoothingStrength ?? 0.35}
+                onChange={(e) => setTrackSmoothing(parseFloat(e.target.value))}
+                className="w-full h-1.5"
+              />
+              <div className="flex justify-between text-[10px] text-slate-500">
+                <span>Raw (0%)</span>
+                <span>Balanced</span>
+                <span>Ultra-Smooth (100%)</span>
+              </div>
+            </div>
+          )}
 
           <button
             disabled={!track || !project.sourceVideo || !project.originWgs84 || autoMatching}

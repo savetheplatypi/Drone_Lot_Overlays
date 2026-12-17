@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, Scissors } from 'lucide-react';
 import { useProjectStore } from '../store/projectStore';
 
@@ -11,6 +11,27 @@ function formatTimecode(frame: number, fps: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}:${String(remFrames).padStart(2, '0')}`;
 }
 
+type DragAction =
+  | { kind: 'playhead' }
+  | { kind: 'work_in' }
+  | { kind: 'work_out' }
+  | {
+      kind: 'lot';
+      id: string;
+      edge: 'in' | 'out' | 'move';
+      startX: number;
+      origIn: number;
+      origOut: number;
+    }
+  | {
+      kind: 'label';
+      id: string;
+      edge: 'in' | 'out' | 'move';
+      startX: number;
+      origIn: number;
+      origOut: number;
+    };
+
 export const TimelineBar: React.FC = () => {
   const {
     project,
@@ -21,18 +42,106 @@ export const TimelineBar: React.FC = () => {
     setCurrentFrame,
     setIsPlaying,
     setTrimRange,
+    updateLotAnimation,
+    updateLabelAnimation,
   } = useProjectStore();
+
+  const tracksAreaRef = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState<DragAction | null>(null);
 
   const video = project.sourceVideo;
   const maxFrame = video ? Math.max(1, video.frameCount - 1) : 300;
   const fps = video?.fps ?? 29.97;
 
-  const pct = (f: number) => `${Math.max(0, Math.min(100, (f / maxFrame) * 100))}%`;
+  const toPct = (f: number) => Math.max(0, Math.min(100, (f / maxFrame) * 100));
+
+  const clientXToFrame = (clientX: number): number => {
+    const el = tracksAreaRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.round(ratio * maxFrame);
+  };
+
+  const clientDxToFrames = (dx: number): number => {
+    const el = tracksAreaRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    return Math.round((dx / Math.max(1, rect.width)) * maxFrame);
+  };
+
+  const beginDrag = (e: React.PointerEvent, action: DragAction) => {
+    if (!video) return;
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setDrag(action);
+    if (action.kind === 'playhead') {
+      setIsPlaying(false);
+      setCurrentFrame(clientXToFrame(e.clientX));
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!drag || !video) return;
+    e.stopPropagation();
+
+    if (drag.kind === 'playhead') {
+      setCurrentFrame(clientXToFrame(e.clientX));
+      return;
+    }
+
+    if (drag.kind === 'work_in') {
+      const f = Math.min(clientXToFrame(e.clientX), trimEndFrame - 2);
+      setTrimRange(Math.max(0, f), trimEndFrame);
+      return;
+    }
+
+    if (drag.kind === 'work_out') {
+      const f = Math.max(clientXToFrame(e.clientX), trimStartFrame + 2);
+      setTrimRange(trimStartFrame, Math.min(maxFrame, f));
+      return;
+    }
+
+    const df = clientDxToFrames(e.clientX - drag.startX);
+    const minLen = 4;
+    let nextIn = drag.origIn;
+    let nextOut = drag.origOut;
+
+    if (drag.edge === 'in') {
+      nextIn = Math.max(0, Math.min(drag.origOut - minLen, drag.origIn + df));
+    } else if (drag.edge === 'out') {
+      nextOut = Math.min(maxFrame, Math.max(drag.origIn + minLen, drag.origOut + df));
+    } else {
+      // Slide entire overlay clip preserving duration
+      const dur = drag.origOut - drag.origIn;
+      nextIn = Math.max(0, Math.min(maxFrame - dur, drag.origIn + df));
+      nextOut = nextIn + dur;
+    }
+
+    if (drag.kind === 'lot') {
+      updateLotAnimation(drag.id, { inFrame: nextIn, outFrame: nextOut });
+    } else {
+      updateLabelAnimation(drag.id, { inFrame: nextIn, outFrame: nextOut });
+    }
+  };
+
+  const handlePointerUp = () => {
+    setDrag(null);
+  };
+
+  const visibleLots = project.lots.filter((l) => l.visible);
+  const playheadPct = toPct(currentFrame);
+  const workInPct = toPct(trimStartFrame);
+  const workOutPct = toPct(trimEndFrame);
 
   return (
-    <div className="h-36 bg-[#12151c] border-t border-border flex flex-col select-none">
-      {/* Transport Controls */}
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/70 text-xs">
+    <div
+      className="h-44 bg-[#12151c] border-t border-border flex flex-col select-none"
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+    >
+      {/* Transport & Work Range Controls */}
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/70 text-xs shrink-0">
         <div className="flex items-center gap-2">
           <button
             disabled={!video}
@@ -66,92 +175,248 @@ export const TimelineBar: React.FC = () => {
           </span>
         </div>
 
-        {/* Work Area Trim Controls (limits tracking & export to exact segment!) */}
+        {/* Work Range Quick Buttons */}
         <div className="flex items-center gap-2 text-[11px]">
-          <Scissors className="w-3.5 h-3.5 text-slate-400" />
+          <Scissors className="w-3.5 h-3.5 text-amber-400" />
           <span className="text-slate-400">Work Range:</span>
           <button
             disabled={!video}
-            onClick={() => setTrimRange(Math.min(currentFrame, trimEndFrame - 1), trimEndFrame)}
-            className="px-2 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-200 font-mono"
-            title="Set Work In to Playhead"
+            onClick={() => setTrimRange(Math.min(currentFrame, trimEndFrame - 2), trimEndFrame)}
+            className="px-2 py-0.5 rounded bg-surface border border-amber-500/40 hover:bg-amber-500/20 text-amber-200 font-mono"
+            title="Set Work Range In to Playhead (or drag left amber bracket on ruler)"
           >
             In: F{trimStartFrame}
           </button>
           <button
             disabled={!video}
-            onClick={() => setTrimRange(trimStartFrame, Math.max(currentFrame, trimStartFrame + 1))}
-            className="px-2 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-200 font-mono"
-            title="Set Work Out to Playhead"
+            onClick={() => setTrimRange(trimStartFrame, Math.max(currentFrame, trimStartFrame + 2))}
+            className="px-2 py-0.5 rounded bg-surface border border-amber-500/40 hover:bg-amber-500/20 text-amber-200 font-mono"
+            title="Set Work Range Out to Playhead (or drag right amber bracket on ruler)"
           >
             Out: F{trimEndFrame}
           </button>
-          <span className="text-slate-500 font-mono">
+          <span className="text-slate-400 font-mono">
             ({((trimEndFrame - trimStartFrame + 1) / fps).toFixed(1)}s)
           </span>
         </div>
       </div>
 
-      {/* Scrubbable Track Lanes */}
-      <div className="flex-1 px-4 py-2 flex flex-col justify-between relative overflow-hidden">
-        {/* Work Area Highlight + Scrubber */}
-        <div className="relative h-6 flex items-center">
-          <div className="absolute inset-x-0 h-2 bg-slate-800 rounded-full overflow-hidden">
+      {/* Interactive Ruler + Draggable Overlay Tracks */}
+      <div className="flex-1 px-4 py-2 flex flex-col gap-2 overflow-hidden">
+        <div ref={tracksAreaRef} className="relative flex-1 flex flex-col gap-1.5">
+          {/* Custom NLE Playbar & Visual Work Range Ruler */}
+          <div
+            onPointerDown={(e) => beginDrag(e, { kind: 'playhead' })}
+            className="relative h-7 rounded bg-[#1a1f29] border border-slate-700/80 cursor-pointer overflow-visible shrink-0"
+          >
+            {/* Dimmed Out-Of-Work-Range Regions */}
             <div
-              style={{
-                left: pct(trimStartFrame),
-                width: `${Math.max(1, ((trimEndFrame - trimStartFrame) / maxFrame) * 100)}%`,
-              }}
-              className="absolute top-0 bottom-0 bg-red-500/35 border-x border-red-400"
+              style={{ left: '0%', width: `${workInPct}%` }}
+              className="absolute inset-y-0 bg-black/55 rounded-l pointer-events-none"
             />
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={maxFrame}
-            value={currentFrame}
-            disabled={!video}
-            onChange={(e) => {
-              setIsPlaying(false);
-              setCurrentFrame(parseInt(e.target.value, 10));
-            }}
-            className="relative z-10 w-full cursor-pointer opacity-90"
-          />
-        </div>
+            <div
+              style={{ left: `${workOutPct}%`, width: `${100 - workOutPct}%` }}
+              className="absolute inset-y-0 bg-black/55 rounded-r pointer-events-none"
+            />
 
-        {/* Mini Layer Bars for Visible Lots & Labels */}
-        <div className="space-y-1 overflow-y-auto max-h-14">
-          {project.lots
-            .filter((l) => l.visible)
-            .slice(0, 2)
-            .map((lot) => (
-              <div key={lot.id} className="relative h-4 bg-slate-900/80 rounded overflow-hidden">
-                <div
-                  style={{
-                    left: pct(lot.animation.inFrame),
-                    width: `${Math.max(2, ((lot.animation.outFrame - lot.animation.inFrame) / maxFrame) * 100)}%`,
-                    backgroundColor: lot.style.fillColor,
-                  }}
-                  className="absolute top-0 bottom-0 opacity-70 px-1.5 text-[10px] font-medium text-white truncate flex items-center"
-                >
-                  {lot.name}
-                </div>
-              </div>
+            {/* Bright Highlighted Active Work Range Band */}
+            <div
+              style={{ left: `${workInPct}%`, width: `${Math.max(0.5, workOutPct - workInPct)}%` }}
+              className="absolute inset-y-0 bg-amber-500/20 border-y-2 border-amber-400/80 pointer-events-none"
+            />
+
+            {/* Subtle Timeline Tick Marks */}
+            {[10, 20, 30, 40, 50, 60, 70, 80, 90].map((p) => (
+              <div
+                key={p}
+                style={{ left: `${p}%` }}
+                className="absolute bottom-0 h-2 w-px bg-slate-500/40 pointer-events-none"
+              />
             ))}
 
-          {project.labels.slice(0, 2).map((lb) => (
-            <div key={lb.id} className="relative h-4 bg-slate-900/80 rounded overflow-hidden">
-              <div
-                style={{
-                  left: pct(lb.animation.inFrame),
-                  width: `${Math.max(2, ((lb.animation.outFrame - lb.animation.inFrame) / maxFrame) * 100)}%`,
-                }}
-                className="absolute top-0 bottom-0 bg-indigo-500/70 px-1.5 text-[10px] font-medium text-white truncate flex items-center"
-              >
-                T: {lb.text}
-              </div>
+            {/* Draggable Work Range IN Bracket Handle */}
+            <div
+              onPointerDown={(e) => beginDrag(e, { kind: 'work_in' })}
+              style={{ left: `${workInPct}%` }}
+              title={`Drag Work Range In (F${trimStartFrame})`}
+              className="absolute top-0 bottom-0 -translate-x-1/2 z-20 w-3 cursor-ew-resize flex items-center justify-center group"
+            >
+              <div className="w-1.5 h-full bg-amber-400 group-hover:bg-amber-300 rounded-l shadow" />
             </div>
-          ))}
+
+            {/* Draggable Work Range OUT Bracket Handle */}
+            <div
+              onPointerDown={(e) => beginDrag(e, { kind: 'work_out' })}
+              style={{ left: `${workOutPct}%` }}
+              title={`Drag Work Range Out (F${trimEndFrame})`}
+              className="absolute top-0 bottom-0 -translate-x-1/2 z-20 w-3 cursor-ew-resize flex items-center justify-center group"
+            >
+              <div className="w-1.5 h-full bg-amber-400 group-hover:bg-amber-300 rounded-r shadow" />
+            </div>
+
+            {/* Playhead Top Handle */}
+            <div
+              style={{ left: `${playheadPct}%` }}
+              className="absolute -top-1 -translate-x-1/2 z-30 pointer-events-none"
+            >
+              <div className="w-3 h-3 bg-red-500 border border-white rotate-45 shadow" />
+            </div>
+          </div>
+
+          {/* Interactive Red (Lot) & Blue (Label) Clip Bars */}
+          <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+            {visibleLots.map((lot) => {
+              const leftPct = toPct(lot.animation.inFrame);
+              const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
+              return (
+                <div
+                  key={lot.id}
+                  className="relative h-6 bg-[#171b24] border border-slate-800/80 rounded overflow-hidden"
+                >
+                  <div
+                    style={{
+                      left: `${leftPct}%`,
+                      width: `${widthPct}%`,
+                      backgroundColor: lot.style.fillColor,
+                    }}
+                    title={`${lot.name} (F${lot.animation.inFrame}–F${lot.animation.outFrame}) — Drag middle to move, drag edges to trim In/Out`}
+                    className="absolute inset-y-0.5 rounded flex items-center opacity-85 hover:opacity-100 transition-opacity shadow"
+                  >
+                    {/* Left IN Handle */}
+                    <div
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: 'lot',
+                          id: lot.id,
+                          edge: 'in',
+                          startX: e.clientX,
+                          origIn: lot.animation.inFrame,
+                          origOut: lot.animation.outFrame,
+                        })
+                      }
+                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-l shrink-0 flex items-center justify-center"
+                    >
+                      <div className="w-0.5 h-3 bg-black/50 rounded" />
+                    </div>
+
+                    {/* Draggable Middle Body */}
+                    <div
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: 'lot',
+                          id: lot.id,
+                          edge: 'move',
+                          startX: e.clientX,
+                          origIn: lot.animation.inFrame,
+                          origOut: lot.animation.outFrame,
+                        })
+                      }
+                      className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
+                    >
+                      <span className="truncate">{lot.name}</span>
+                      <span className="font-mono text-[9px] opacity-80 ml-2 shrink-0">
+                        F{lot.animation.inFrame}–{lot.animation.outFrame}
+                      </span>
+                    </div>
+
+                    {/* Right OUT Handle */}
+                    <div
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: 'lot',
+                          id: lot.id,
+                          edge: 'out',
+                          startX: e.clientX,
+                          origIn: lot.animation.inFrame,
+                          origOut: lot.animation.outFrame,
+                        })
+                      }
+                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-r shrink-0 flex items-center justify-center"
+                    >
+                      <div className="w-0.5 h-3 bg-black/50 rounded" />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {project.labels.map((lb) => {
+              const leftPct = toPct(lb.animation.inFrame);
+              const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
+              return (
+                <div
+                  key={lb.id}
+                  className="relative h-6 bg-[#171b24] border border-slate-800/80 rounded overflow-hidden"
+                >
+                  <div
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    title={`Label "${lb.text}" (F${lb.animation.inFrame}–F${lb.animation.outFrame}) — Drag middle to move, drag edges to trim In/Out`}
+                    className="absolute inset-y-0.5 rounded bg-indigo-600/85 hover:bg-indigo-500 flex items-center transition-colors shadow"
+                  >
+                    {/* Left IN Handle */}
+                    <div
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: 'label',
+                          id: lb.id,
+                          edge: 'in',
+                          startX: e.clientX,
+                          origIn: lb.animation.inFrame,
+                          origOut: lb.animation.outFrame,
+                        })
+                      }
+                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-l shrink-0 flex items-center justify-center"
+                    >
+                      <div className="w-0.5 h-3 bg-black/50 rounded" />
+                    </div>
+
+                    {/* Draggable Middle Body */}
+                    <div
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: 'label',
+                          id: lb.id,
+                          edge: 'move',
+                          startX: e.clientX,
+                          origIn: lb.animation.inFrame,
+                          origOut: lb.animation.outFrame,
+                        })
+                      }
+                      className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
+                    >
+                      <span className="truncate">T: {lb.text}</span>
+                      <span className="font-mono text-[9px] opacity-80 ml-2 shrink-0">
+                        F{lb.animation.inFrame}–{lb.animation.outFrame}
+                      </span>
+                    </div>
+
+                    {/* Right OUT Handle */}
+                    <div
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: 'label',
+                          id: lb.id,
+                          edge: 'out',
+                          startX: e.clientX,
+                          origIn: lb.animation.inFrame,
+                          origOut: lb.animation.outFrame,
+                        })
+                      }
+                      className="w-2.5 h-full cursor-ew-resize bg-white/35 hover:bg-white/75 rounded-r shrink-0 flex items-center justify-center"
+                    >
+                      <div className="w-0.5 h-3 bg-black/50 rounded" />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Full-Height Red Playhead Needle Slicing Through All Tracks */}
+          <div
+            style={{ left: `${playheadPct}%` }}
+            className="absolute top-1 bottom-0 w-0.5 bg-red-500/90 pointer-events-none z-20 shadow"
+          />
         </div>
       </div>
     </div>
