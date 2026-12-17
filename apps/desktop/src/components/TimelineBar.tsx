@@ -310,7 +310,7 @@ export const TimelineBar: React.FC = () => {
               ? 'bg-amber-500/15 ring-1 ring-amber-400/50'
               : 'hover:bg-slate-800/60'
           }`}
-          title="Click to target Work Range with I / O keys (Shift+I / Shift+O always trims Work Range)"
+          title="Work Range (press I / O keys anytime to set In / Out; use [ / ] to trim selected Lot or Label)"
         >
           <Scissors className="w-3.5 h-3.5 text-amber-400" />
           <span className="text-slate-400">Work Range:</span>
