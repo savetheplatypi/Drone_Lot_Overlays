@@ -190,7 +190,7 @@ def health() -> Dict[str, Any]:
         ff = find_ffmpeg_binary()
     except FileNotFoundError:
         ff = None
-    return {"ok": True, "version": "0.1.0", "ffmpeg": ff}
+    return {"ok": True, "version": "1.0.0", "ffmpeg": ff}
 
 
 @app.post("/probe")
