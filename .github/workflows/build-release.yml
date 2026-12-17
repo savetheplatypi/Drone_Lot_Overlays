@@ -84,8 +84,8 @@ jobs:
 
       - name: Install Python Engine & PyInstaller
         run: |
-          python3 -m pip install --upgrade pip
-          pip3 install -e ./engine pyinstaller
+          python -m pip install --upgrade pip
+          python -m pip install -e ./engine pyinstaller
 
       - name: Download Self-Contained Static FFmpeg & FFprobe (macOS ${{ matrix.arch }})
         run: |
@@ -96,7 +96,7 @@ jobs:
           apps/desktop/resources/ffmpeg/ffmpeg -version | head -n 2
 
       - name: Build Standalone lot-engine Sidecar (macOS ${{ matrix.arch }})
-        run: python3 engine/build_sidecar.py
+        run: python engine/build_sidecar.py
 
       - name: Build & Package macOS .dmg (${{ matrix.arch }})
         env:
