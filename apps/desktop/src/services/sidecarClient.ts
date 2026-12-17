@@ -199,6 +199,35 @@ export async function fetchTopoContours(params: {
   return postJson('/topo/contours', params);
 }
 
+export interface MultiFrameCalibrateResponse {
+  available: boolean;
+  reason?: string;
+  status?: 'geo_aligned';
+  originWgs84?: Wgs84Origin;
+  intrinsics?: CameraIntrinsics;
+  reprojectionErrorPx?: number;
+  visualMatchCount?: number;
+  sampledFrames?: number[];
+  posOffsetEnu?: [number, number, number];
+  yprOffsetDeg?: [number, number, number];
+  landmarks?: LandmarkCorrespondence[];
+  frames?: CameraFramePose[];
+}
+
+export async function autoCalibrateTrack(params: {
+  videoPath: string;
+  originWgs84?: Wgs84Origin | null;
+  lotVerticesWgs84: Array<[number, number]>;
+  startFrame: number;
+  endFrame: number;
+  numSampleFrames?: number;
+  satelliteProvider?: string;
+  demProvider?: string;
+  mapboxToken?: string;
+}): Promise<MultiFrameCalibrateResponse> {
+  return postJson<MultiFrameCalibrateResponse>('/align/auto-calibrate', params);
+}
+
 export async function startAlphaExport(params: {
   codec: ExportCodecPreset;
   outputPath: string;

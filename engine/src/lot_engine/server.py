@@ -34,7 +34,10 @@ from .geo.enu_projection import (
 )
 from .geo.kml_parser import parse_kml_or_kmz
 from .geo.topo_contours import generate_topo_contours_enu
-from .geo.visual_matcher import auto_match_satellite_to_frame
+from .geo.visual_matcher import (
+    auto_calibrate_telemetry_multiframe,
+    auto_match_satellite_to_frame,
+)
 from .media.exporter import AlphaVideoPipeExporter, ExportConfig
 from .media.ffprobe import find_ffmpeg_binary, probe_video
 from .media.srt_parser import build_telemetry_camera_poses, load_video_telemetry
@@ -165,6 +168,18 @@ class TopoContoursRequest(BaseModel):
     originWgs84: Dict[str, float]
     radiusMeters: float = 420.0
     intervalMeters: float = 10.0
+    demProvider: str = "usgs_3dep_and_terrarium"
+    mapboxToken: Optional[str] = None
+
+
+class MultiFrameCalibrateRequest(BaseModel):
+    videoPath: str
+    originWgs84: Optional[Dict[str, float]] = None
+    lotVerticesWgs84: List[List[float]] = []
+    startFrame: int = 0
+    endFrame: Optional[int] = None
+    numSampleFrames: int = 3
+    satelliteProvider: str = "esri"
     demProvider: str = "usgs_3dep_and_terrarium"
     mapboxToken: Optional[str] = None
 
@@ -730,6 +745,94 @@ def api_topo_contours(req: TopoContoursRequest) -> Dict[str, Any]:
         datum_bias_m=bias,
     )
     return {"contours": contours}
+
+
+@app.post("/align/auto-calibrate")
+def api_align_auto_calibrate(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
+    """Fast 1-click multi-frame DJI telemetry + 3D satellite auto-calibration (~5s)."""
+    meta = probe_video(req.videoPath)
+    telem = load_video_telemetry(req.videoPath)
+    valid_yaw = [s for s in telem if s.yaw_deg is not None]
+    if not valid_yaw:
+        return {"available": False, "reason": "No DJI telemetry with compass/gimbal orientation found."}
+
+    if req.originWgs84:
+        origin = EnuOrigin(
+            lat_deg=req.originWgs84["lat"],
+            lon_deg=req.originWgs84["lon"],
+            alt_m=req.originWgs84.get("altMeters", 0.0),
+        )
+    else:
+        origin = EnuOrigin(
+            lat_deg=valid_yaw[0].lat,
+            lon_deg=valid_yaw[0].lon,
+            alt_m=valid_yaw[0].abs_alt_m,
+        )
+
+    f_prior = round(meta.width * 0.78, 2)
+    intr = CameraIntrinsicsModel(
+        width=meta.width,
+        height=meta.height,
+        fx=f_prior,
+        fy=f_prior,
+        cx=meta.width / 2.0,
+        cy=meta.height / 2.0,
+    )
+    dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
+    verts = [(float(v[0]), float(v[1])) for v in req.lotVerticesWgs84]
+    end_f = req.endFrame if req.endFrame is not None else max(0, meta.frame_count - 1)
+
+    cal = auto_calibrate_telemetry_multiframe(
+        video_path=req.videoPath,
+        telemetry=valid_yaw,
+        origin=origin,
+        intr=intr,
+        lot_vertices_lon_lat=verts,
+        dem=dem,
+        start_frame=req.startFrame,
+        end_frame=end_f,
+        sat_provider=req.satelliteProvider,
+        mapbox_token=req.mapboxToken,
+        num_sample_frames=req.numSampleFrames,
+    )
+    return {
+        "available": True,
+        "status": "geo_aligned",
+        "originWgs84": {
+            "lat": origin.lat_deg,
+            "lon": origin.lon_deg,
+            "altMeters": origin.alt_m,
+        },
+        "intrinsics": {
+            "width": intr.width,
+            "height": intr.height,
+            "fx": intr.fx,
+            "fy": intr.fy,
+            "cx": intr.cx,
+            "cy": intr.cy,
+            "k1": 0.0,
+            "k2": 0.0,
+        },
+        "reprojectionErrorPx": cal.reprojection_error_px,
+        "visualMatchCount": cal.visual_match_count,
+        "sampledFrames": cal.sampled_frames,
+        "posOffsetEnu": list(cal.pos_offset_enu),
+        "yprOffsetDeg": list(cal.ypr_offset_deg),
+        "landmarks": [
+            {
+                "id": f"cal_{uuid.uuid4().hex[:6]}",
+                "name": f"Cal {idx + 1}",
+                "lat": m.lat,
+                "lon": m.lon,
+                "altMeters": m.alt_m,
+                "frameIndex": m.frame_index,
+                "pixelX": m.pixel_x,
+                "pixelY": m.pixel_y,
+            }
+            for idx, m in enumerate(cal.landmarks)
+        ],
+        "frames": _serialize_frames(cal.poses),
+    }
 
 
 @app.get("/frame/extract")

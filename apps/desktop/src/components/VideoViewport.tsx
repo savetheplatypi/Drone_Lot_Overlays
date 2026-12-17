@@ -91,7 +91,7 @@ export const VideoViewport: React.FC = () => {
   const showOverlayRef = useRef(true);
 
   const [showOverlay, setShowOverlay] = useState(true);
-  const [showPins, setShowPins] = useState(true);
+  const [showPins, setShowPins] = useState(false);
   const [showTopo, setShowTopo] = useState(false);
   // Direct Lot Drag is ON by default so users can simply grab the red lot & glide it into place!
   const [moveLotMode, setMoveLotMode] = useState(true);
@@ -314,7 +314,7 @@ export const VideoViewport: React.FC = () => {
           const pose = getSmoothedPoseForFrame(
             trk.frames,
             activeFrame,
-            trk.smoothingStrength ?? 0.35
+            trk.smoothingStrength ?? 0.75
           );
           if (pose) {
             gs.applyCameraPose(pose);

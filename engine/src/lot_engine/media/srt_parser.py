@@ -327,11 +327,14 @@ def build_telemetry_camera_poses(
     origin: EnuOrigin,
     start_frame: int = 0,
     end_frame: Optional[int] = None,
+    pos_offset_enu: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ypr_offset_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> List[FrameExtrinsics]:
     """Convert DJI telemetry samples into smooth ENU camera extrinsics in <0.1 seconds!
 
-    Enables instant zero-click lot overlay preview right after loading video + KML,
-    and provides unambiguous 3D orientation constraints for visual SfM alignment.
+    Uses 3-axis motorized gimbal yaw calibrated to True North (eliminating drone body wobble)
+    and supports applying solved 6-DOF GPS/barometric/compass calibration offsets across the
+    entire clip.
     """
     valid = [s for s in telemetry if s.yaw_deg is not None]
     if not valid:
@@ -376,15 +379,21 @@ def build_telemetry_camera_poses(
     pitches_s = _smooth(pitches, sigma=8.0)
     rolls_s = _smooth(rolls, sigma=8.0)
 
+    d_pos = np.asarray(pos_offset_enu, dtype=np.float64)
+    d_yaw, d_pitch, d_roll = ypr_offset_deg
+
     lo = start_frame
     hi = end_frame if end_frame is not None else int(f_idx[-1])
     poses: List[FrameExtrinsics] = []
     for fi in range(lo, hi + 1):
         t = float(fi)
-        pos = np.array([np.interp(t, f_idx, enu_s[:, c]) for c in range(3)], dtype=np.float64)
-        yaw = float(np.interp(t, f_idx, yaws_s))
-        pitch = float(np.interp(t, f_idx, pitches_s))
-        roll = float(np.interp(t, f_idx, rolls_s))
+        pos = (
+            np.array([np.interp(t, f_idx, enu_s[:, c]) for c in range(3)], dtype=np.float64)
+            + d_pos
+        )
+        yaw = float(np.interp(t, f_idx, yaws_s)) + d_yaw
+        pitch = float(np.interp(t, f_idx, pitches_s)) + d_pitch
+        roll = float(np.interp(t, f_idx, rolls_s)) + d_roll
         R = yaw_pitch_roll_to_enu_r_w2c(yaw, pitch, roll)
         t_vec = -R @ pos
         poses.append(FrameExtrinsics(frame_index=fi, R_w2c=R, t_w2c=t_vec))

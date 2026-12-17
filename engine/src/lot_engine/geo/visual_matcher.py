@@ -23,7 +23,14 @@ from PIL import Image
 
 from .align_solver import CameraIntrinsicsModel, FrameExtrinsics
 from .dem_provider import DemProvider, _lat_lon_to_tile_xy
-from .enu_projection import EnuOrigin, wgs84_batch_to_enu
+from .enu_projection import EnuOrigin, wgs84_batch_to_enu, wgs84_to_enu
+from ..media.ffprobe import find_ffmpeg_binary, probe_video
+from ..media.srt_parser import (
+    TelemetrySample,
+    build_telemetry_camera_poses,
+    yaw_pitch_roll_to_enu_r_w2c,
+)
+from scipy.optimize import least_squares
 
 
 @dataclass
@@ -368,3 +375,194 @@ def auto_match_satellite_to_frame(
                     break
 
     return matches_out
+
+
+def _extract_frame_bgr(video_path: str, fps: float, frame_index: int, width: int = 960) -> Optional[np.ndarray]:
+    sec = max(0.0, frame_index / max(1.0, fps))
+    ff = find_ffmpeg_binary()
+    proc = subprocess.run(
+        [
+            ff,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{sec:.6f}",
+            "-i",
+            video_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={width}:-2",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "pipe:1",
+        ],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
+@dataclass
+class MultiFrameCalibrationResult:
+    poses: List[FrameExtrinsics]
+    landmarks: List[AutoLandmarkMatch]
+    pos_offset_enu: Tuple[float, float, float]
+    ypr_offset_deg: Tuple[float, float, float]
+    reprojection_error_px: float
+    visual_match_count: int
+    sampled_frames: List[int]
+
+
+def auto_calibrate_telemetry_multiframe(
+    video_path: str,
+    telemetry: List[TelemetrySample],
+    origin: EnuOrigin,
+    intr: CameraIntrinsicsModel,
+    lot_vertices_lon_lat: Sequence[Tuple[float, float]],
+    dem: DemProvider,
+    start_frame: int,
+    end_frame: int,
+    sat_provider: str = "esri",
+    mapbox_token: Optional[str] = None,
+    num_sample_frames: int = 3,
+) -> MultiFrameCalibrationResult:
+    """Sample multiple frames across [start_frame..end_frame], visually match 3D satellite
+    terrain to each drone frame, and solve the physically bounded 6-DOF DJI calibration offset
+    (dEast, dNorth, dAlt_baro, dYaw, dPitch, dRoll) across all sampled frames simultaneously!
+    """
+    meta = probe_video(video_path)
+    total_clip_frames = max(1, meta.frame_count)
+    lo = max(0, min(start_frame, total_clip_frames - 1))
+    hi = max(lo, min(end_frame, total_clip_frames - 1))
+
+    base_poses = build_telemetry_camera_poses(
+        telemetry, origin, start_frame=0, end_frame=total_clip_frames - 1
+    )
+    if not base_poses:
+        raise ValueError("Telemetry does not contain valid compass/gimbal orientation.")
+
+    if hi - lo < 10 or num_sample_frames <= 1:
+        sample_frames = [lo]
+    else:
+        fracs = np.linspace(0.15, 0.85, num_sample_frames)
+        sample_frames = sorted(set(int(round(lo + f * (hi - lo))) for f in fracs))
+
+    valid = sorted([s for s in telemetry if s.yaw_deg is not None], key=lambda s: s.frame_index)
+    f_arr = np.array([s.frame_index for s in valid], dtype=np.float64)
+    enu_arr = wgs84_batch_to_enu([(s.lat, s.lon, s.abs_alt_m) for s in valid], origin)
+    ac_yaws = np.unwrap(np.radians([float(s.yaw_deg) for s in valid]))
+    if all(s.gimbal_yaw_deg is not None for s in valid):
+        gim_yaws = np.unwrap(np.radians([float(s.gimbal_yaw_deg) for s in valid]))
+        yaws_deg = np.degrees(gim_yaws + float(np.median(ac_yaws - gim_yaws)))
+    else:
+        yaws_deg = np.degrees(ac_yaws)
+    pitches_deg = np.array([float(s.pitch_deg or 0.0) for s in valid], dtype=np.float64)
+    rolls_deg = np.array([float(s.roll_deg or 0.0) for s in valid], dtype=np.float64)
+
+    all_visual_matches: List[AutoLandmarkMatch] = []
+    all_seed_matches: List[AutoLandmarkMatch] = []
+
+    for fi in sample_frames:
+        frame_bgr = _extract_frame_bgr(video_path, meta.fps, fi, width=960)
+        if frame_bgr is None:
+            continue
+        pose = base_poses[min(fi, len(base_poses) - 1)]
+        matches = auto_match_satellite_to_frame(
+            frame_bgr=frame_bgr,
+            frame_index=fi,
+            origin=origin,
+            pose=pose,
+            intr=intr,
+            lot_vertices_lon_lat=lot_vertices_lon_lat,
+            dem=dem,
+            sat_provider=sat_provider,
+            mapbox_token=mapbox_token,
+            max_landmarks=5,
+        )
+        for m in matches:
+            if m.source == "visual_match":
+                all_visual_matches.append(m)
+            else:
+                all_seed_matches.append(m)
+
+    if len(all_visual_matches) < 4:
+        return MultiFrameCalibrationResult(
+            poses=base_poses,
+            landmarks=(all_visual_matches + all_seed_matches)[:6],
+            pos_offset_enu=(0.0, 0.0, 0.0),
+            ypr_offset_deg=(0.0, 0.0, 0.0),
+            reprojection_error_px=0.0,
+            visual_match_count=len(all_visual_matches),
+            sampled_frames=sample_frames,
+        )
+
+    obs_data = []
+    for m in all_visual_matches:
+        pt_enu = wgs84_to_enu(m.lat, m.lon, m.alt_m, origin)
+        t = float(m.frame_index)
+        cam_p = np.array([np.interp(t, f_arr, enu_arr[:, c]) for c in range(3)], dtype=np.float64)
+        cam_y = float(np.interp(t, f_arr, yaws_deg))
+        cam_pi = float(np.interp(t, f_arr, pitches_deg))
+        cam_r = float(np.interp(t, f_arr, rolls_deg))
+        obs_data.append((pt_enu, cam_p, cam_y, cam_pi, cam_r, m.pixel_x, m.pixel_y))
+
+    def residuals(params: np.ndarray) -> np.ndarray:
+        dE, dN, dU, dYaw, dPitch, dRoll = params
+        dPos = np.array([dE, dN, dU], dtype=np.float64)
+        errs: List[float] = []
+        for pt_enu, cam_p, cam_y, cam_pi, cam_r, u_obs, v_obs in obs_data:
+            R = yaw_pitch_roll_to_enu_r_w2c(cam_y + dYaw, cam_pi + dPitch, cam_r + dRoll)
+            p_cam = R @ (pt_enu - (cam_p + dPos))
+            if p_cam[2] <= 1.0:
+                errs.extend([500.0, 500.0])
+                continue
+            u_pred = intr.fx * (p_cam[0] / p_cam[2]) + intr.cx
+            v_pred = intr.fy * (p_cam[1] / p_cam[2]) + intr.cy
+            errs.append(float(u_pred - u_obs))
+            errs.append(float(v_pred - v_obs))
+        errs.extend([dE * 0.4, dN * 0.4, dU * 0.25, dYaw * 2.0, dPitch * 2.0, dRoll * 4.0])
+        return np.array(errs, dtype=np.float64)
+
+    lb = np.array([-35.0, -35.0, -45.0, -10.0, -7.0, -3.5], dtype=np.float64)
+    ub = np.array([35.0, 35.0, 45.0, 10.0, 7.0, 3.5], dtype=np.float64)
+
+    res = least_squares(
+        residuals,
+        x0=np.zeros(6, dtype=np.float64),
+        bounds=(lb, ub),
+        method="trf",
+        loss="soft_l1",
+        f_scale=15.0,
+        max_nfev=300,
+    )
+    dE, dN, dU, dYaw, dPitch, dRoll = [float(v) for v in res.x]
+
+    pixel_res = residuals(res.x)[: len(obs_data) * 2].reshape(-1, 2)
+    rmse_px = float(np.sqrt(np.mean(np.sum(pixel_res * pixel_res, axis=1))))
+
+    calibrated_poses = build_telemetry_camera_poses(
+        telemetry,
+        origin,
+        start_frame=0,
+        end_frame=total_clip_frames - 1,
+        pos_offset_enu=(dE, dN, dU),
+        ypr_offset_deg=(dYaw, dPitch, dRoll),
+    )
+
+    return MultiFrameCalibrationResult(
+        poses=calibrated_poses,
+        landmarks=all_visual_matches[:8],
+        pos_offset_enu=(round(dE, 2), round(dN, 2), round(dU, 2)),
+        ypr_offset_deg=(round(dYaw, 2), round(dPitch, 2), round(dRoll, 2)),
+        reprojection_error_px=round(rmse_px, 2),
+        visual_match_count=len(all_visual_matches),
+        sampled_frames=sample_frames,
+    )

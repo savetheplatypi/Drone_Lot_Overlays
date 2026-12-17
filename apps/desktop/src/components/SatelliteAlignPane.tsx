@@ -1,13 +1,26 @@
 import React, { useEffect, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
-import { Compass, Crosshair, MapPin, RotateCcw, Sparkles, Trash2, Wand2 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Compass,
+  Crosshair,
+  MapPin,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Wand2,
+} from 'lucide-react';
 import type { MapProviderSettings } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import {
+  autoCalibrateTrack,
   autoMatchLandmarks,
   fetchTelemetryPreview,
+  pollTrackStatus,
   sampleDemAltitude,
   solveLandmarkAlignment,
+  startTrackingJob,
 } from '../services/sidecarClient';
 
 function buildSatelliteTileUrl(settings: MapProviderSettings): string[] {
@@ -50,6 +63,8 @@ export const SatelliteAlignPane: React.FC = () => {
   const {
     project,
     currentFrame,
+    trimStartFrame,
+    trimEndFrame,
     pendingLandmark,
     setPendingLandmark,
     updateLandmark,
@@ -60,6 +75,7 @@ export const SatelliteAlignPane: React.FC = () => {
     updateManualNudge,
     resetManualNudge,
     setTrackSmoothing,
+    setTrackProgress,
     pushUndoSnapshot,
   } = useProjectStore();
 
@@ -67,10 +83,11 @@ export const SatelliteAlignPane: React.FC = () => {
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markersRef = useRef<maplibregl.Marker[]>([]);
 
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [pickMode, setPickMode] = useState(false);
   const [solving, setSolving] = useState(false);
   const [autoMatching, setAutoMatching] = useState(false);
-  const [snappingTelem, setSnappingTelem] = useState(false);
+  const [calibrating, setCalibrating] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [solveError, setSolveError] = useState<string | null>(null);
 
@@ -239,7 +256,7 @@ export const SatelliteAlignPane: React.FC = () => {
         } catch {
           // Keep existing elevation if offline
         }
-        setStatusMsg('Pin moved — click "Solve 3D Alignment from Pins" when ready (or Ctrl+Z to undo).');
+        setStatusMsg('Pin moved — click Solve in Advanced to apply (or Ctrl+Z to undo).');
       });
 
       markersRef.current.push(marker);
@@ -254,11 +271,63 @@ export const SatelliteAlignPane: React.FC = () => {
         .addTo(map);
       markersRef.current.push(marker);
     }
-  }, [track?.landmarks, pendingLandmark, updateLandmark, project.mapSettings]);
+  }, [track?.landmarks, pendingLandmark, updateLandmark, project.mapSettings, pushUndoSnapshot]);
 
-  const handleSnapToTelemetry = async () => {
+  const handleMultiFrameCalibrate = async () => {
     if (!project.sourceVideo) return;
-    setSnappingTelem(true);
+    setCalibrating(true);
+    setSolveError(null);
+    setStatusMsg('Sampling 3 frames across Work Range & calibrating GPS/barometer/compass...');
+    try {
+      const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
+      const cal = await autoCalibrateTrack({
+        videoPath: project.sourceVideo.path,
+        originWgs84: project.originWgs84,
+        lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
+        startFrame: trimStartFrame,
+        endFrame: trimEndFrame,
+        numSampleFrames: 3,
+        satelliteProvider: project.mapSettings.satelliteProvider,
+        demProvider: project.mapSettings.demProvider,
+        mapboxToken: project.mapSettings.mapboxToken,
+      });
+      if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
+        pushUndoSnapshot();
+        setCameraTrack(
+          {
+            status: 'geo_aligned',
+            intrinsics: cal.intrinsics,
+            frames: cal.frames,
+            landmarks: cal.landmarks ?? [],
+            manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+            smoothingStrength: track?.smoothingStrength ?? 0.75,
+            reprojectionErrorPx: cal.reprojectionErrorPx ?? null,
+          },
+          null,
+          cal.originWgs84
+        );
+        const off = cal.posOffsetEnu;
+        const ypr = cal.yprOffsetDeg;
+        setStatusMsg(
+          (cal.visualMatchCount ?? 0) >= 4 && off && ypr
+            ? `Calibrated across ${cal.sampledFrames?.length ?? 3} frames (${cal.visualMatchCount} satellite matches · alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°).`
+            : 'Snapped to 3-axis gimbal DJI telemetry (not enough seasonal satellite matches to refine further — drag lot directly to nudge).'
+        );
+      } else {
+        setSolveError(cal.reason || 'No DJI telemetry available in this clip.');
+        setStatusMsg(null);
+      }
+    } catch (err) {
+      setSolveError(err instanceof Error ? err.message : String(err));
+      setStatusMsg(null);
+    } finally {
+      setCalibrating(false);
+    }
+  };
+
+  const handleSnapRawTelemetry = async () => {
+    if (!project.sourceVideo) return;
+    setCalibrating(true);
     setSolveError(null);
     try {
       const res = await fetchTelemetryPreview(project.sourceVideo.path, project.originWgs84);
@@ -271,22 +340,74 @@ export const SatelliteAlignPane: React.FC = () => {
             frames: res.frames,
             landmarks: [],
             manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+            smoothingStrength: 0.75,
           },
           null,
           res.originWgs84
         );
-        setStatusMsg('Snapped cleanly to DJI GPS + Gimbal 3D telemetry (zero drift)!');
-      } else {
-        setSolveError(res.reason || 'No DJI telemetry available in this clip.');
+        setStatusMsg('Reset cleanly to raw 3-axis gimbal DJI telemetry at 75% smoothing.');
       }
     } catch (err) {
       setSolveError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSnappingTelem(false);
+      setCalibrating(false);
     }
   };
 
-  const handleAutoMatch = async () => {
+  const handleDeepVisualSfm = async () => {
+    if (!project.sourceVideo) return;
+    setTrackProgress({ active: true, progress: 0.02, message: 'Starting deep visual 3D SfM track...' });
+    try {
+      const { jobId } = await startTrackingJob({
+        videoPath: project.sourceVideo.path,
+        startFrame: trimStartFrame,
+        endFrame: trimEndFrame,
+        originWgs84: project.originWgs84,
+        useTelemetryAutoAlign: true,
+      });
+      const poll = async () => {
+        const st = await pollTrackStatus(jobId);
+        if (st.status === 'running') {
+          setTrackProgress({ active: true, progress: st.progress, message: st.message });
+          setTimeout(poll, 600);
+          return;
+        }
+        if (st.status === 'failed') {
+          setTrackProgress({ active: false, progress: 0, message: st.message, error: st.error });
+          return;
+        }
+        if (st.status === 'completed' && st.result) {
+          pushUndoSnapshot();
+          setCameraTrack(
+            {
+              status: st.result.status,
+              intrinsics: st.result.intrinsics,
+              sfmFrames: st.result.sfmFrames,
+              frames: st.result.frames,
+              landmarks: [],
+              manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+              smoothingStrength: 0.75,
+              reprojectionErrorPx: st.result.reprojectionErrorPx,
+              telemetryScaleMeters: st.result.telemetryScaleMeters,
+            },
+            jobId,
+            st.result.originWgs84
+          );
+          setTrackProgress({ active: false, progress: 1, message: st.message });
+        }
+      };
+      setTimeout(poll, 500);
+    } catch (err) {
+      setTrackProgress({
+        active: false,
+        progress: 0,
+        message: 'Visual SfM failed',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleAutoMatchSingleFrame = async () => {
     if (!track || !project.sourceVideo || !project.originWgs84) return;
     const pose =
       track.frames.find((f) => f.frameIndex === currentFrame) ??
@@ -295,7 +416,6 @@ export const SatelliteAlignPane: React.FC = () => {
 
     setAutoMatching(true);
     setSolveError(null);
-    setStatusMsg('Rendering 3D satellite view & matching visual landmarks...');
     try {
       const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
       const res = await autoMatchLandmarks({
@@ -309,21 +429,12 @@ export const SatelliteAlignPane: React.FC = () => {
         demProvider: project.mapSettings.demProvider,
         mapboxToken: project.mapSettings.mapboxToken,
       });
-
       if (res.landmarks.length > 0) {
-        const visualCount = res.landmarks.filter((l) => l.source === 'visual_match').length;
         setLandmarks(res.landmarks);
-        setStatusMsg(
-          visualCount >= 3
-            ? `Auto-matched ${visualCount} visual satellite landmarks! Drag any pin to tweak, then click Solve.`
-            : `Placed ${res.landmarks.length} draggable seed pins from current 3D pose. Drag pins onto exact road/lot corners, then click Solve.`
-        );
-      } else {
-        setStatusMsg('No visible landmarks found on this frame — scrub to a frame showing the lot.');
+        setStatusMsg(`Placed ${res.landmarks.length} pins on F${currentFrame}.`);
       }
     } catch (err) {
       setSolveError(err instanceof Error ? err.message : String(err));
-      setStatusMsg(null);
     } finally {
       setAutoMatching(false);
     }
@@ -354,7 +465,7 @@ export const SatelliteAlignPane: React.FC = () => {
         reprojectionErrorPx: res.reprojectionErrorPx,
         frames: res.frames,
       });
-      setStatusMsg(`3D Alignment updated (${res.reprojectionErrorPx.toFixed(2)}px RMSE). Press Ctrl+Z to undo if needed.`);
+      setStatusMsg(`Pin alignment applied (${res.reprojectionErrorPx.toFixed(2)}px). Ctrl+Z to undo.`);
     } catch (err) {
       setSolveError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -362,83 +473,52 @@ export const SatelliteAlignPane: React.FC = () => {
     }
   };
 
+  const hasDji = Boolean(
+    project.sourceVideo &&
+      (project.sourceVideo.hasEmbeddedDjiTelemetry || project.sourceVideo.srtTelemetryPath)
+  );
+
   return (
     <div className="flex flex-col h-full text-xs">
-      {/* Satellite Map Reference & Landmark Picker */}
+      {/* Satellite Map Reference */}
       <div className="p-2.5 border-b border-border flex items-center justify-between bg-[#14171d]">
         <span className="font-semibold text-slate-200 flex items-center gap-1.5">
           <MapPin className="w-3.5 h-3.5 text-red-400" />
-          Satellite & Alignment
+          Satellite Reference
         </span>
-        <button
-          disabled={!track}
-          onClick={() => setPickMode((v) => !v)}
-          className={`flex items-center gap-1 px-2.5 py-1 rounded font-medium transition ${
-            pickMode
-              ? 'bg-amber-500 text-black'
-              : 'bg-surface border border-border text-slate-200 hover:bg-slate-700 disabled:opacity-40'
-          }`}
-        >
-          <Crosshair className="w-3.5 h-3.5" />
-          {pickMode ? 'Picking On' : 'Add Pin'}
-        </button>
+        {advancedOpen && (
+          <button
+            disabled={!track}
+            onClick={() => setPickMode((v) => !v)}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded font-medium transition ${
+              pickMode
+                ? 'bg-amber-500 text-black'
+                : 'bg-surface border border-border text-slate-200 hover:bg-slate-700 disabled:opacity-40'
+            }`}
+          >
+            <Crosshair className="w-3 h-3" />
+            {pickMode ? 'Picking On' : 'Add Pin'}
+          </button>
+        )}
       </div>
 
-      <div ref={mapContainerRef} className="w-full h-52 bg-slate-900 border-b border-border" />
+      <div ref={mapContainerRef} className="w-full h-48 bg-slate-900 border-b border-border" />
 
-      {/* Scrollable Alignment & 3D Nudge Controls */}
+      {/* Clean Main Controls */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4">
-        {/* Instant DJI Telemetry Snap + Auto-Match */}
+        {/* Primary 1-Click Auto Calibration */}
         <div className="space-y-2">
-          {project.sourceVideo &&
-            (project.sourceVideo.hasEmbeddedDjiTelemetry ||
-              project.sourceVideo.srtTelemetryPath) && (
+          {hasDji && (
             <button
-              disabled={snappingTelem}
-              onClick={handleSnapToTelemetry}
+              disabled={calibrating}
+              onClick={handleMultiFrameCalibrate}
               className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 font-semibold text-white transition"
-              title="Recompute clean 3D camera poses directly from DJI GPS + 3-axis gimbal stabilized yaw/pitch/roll"
+              title="Samples 3 frames across the Work Range and auto-calibrates DJI GPS, barometer altitude, and compass yaw"
             >
-              <Compass className="w-3.5 h-3.5" />
-              {snappingTelem ? 'Snapping to DJI Telemetry...' : 'Snap Track to DJI Telemetry (0.2s)'}
+              <Sparkles className="w-3.5 h-3.5" />
+              {calibrating ? 'Calibrating 3 Frames...' : 'Auto-Calibrate (3-Frame DJI + Sat)'}
             </button>
           )}
-
-          {/* Live Real-Time Camera Track Stabilization / Smoothing Slider */}
-          {track && (
-            <div className="p-2.5 rounded bg-surface border border-border space-y-1.5">
-              <div className="flex justify-between text-[11px]">
-                <span className="text-slate-200 font-medium">Track Stabilization / Smoothing</span>
-                <span className="font-mono text-emerald-300">
-                  {Math.round((track.smoothingStrength ?? 0.35) * 100)}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={track.smoothingStrength ?? 0.35}
-                onChange={(e) => setTrackSmoothing(parseFloat(e.target.value))}
-                className="w-full h-1.5"
-              />
-              <div className="flex justify-between text-[10px] text-slate-500">
-                <span>Raw (0%)</span>
-                <span>Balanced</span>
-                <span>Ultra-Smooth (100%)</span>
-              </div>
-            </div>
-          )}
-
-          <button
-            disabled={!track || !project.sourceVideo || !project.originWgs84 || autoMatching}
-            onClick={handleAutoMatch}
-            className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 disabled:text-slate-400 font-semibold text-white transition"
-            title="Renders a 3D perspective satellite view from the drone camera and matches features against the video frame"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            {autoMatching ? 'Matching 3D Satellite ↔ Video...' : 'Auto-Match Landmarks (3D Sat ↔ Video)'}
-          </button>
 
           {statusMsg && (
             <div className="p-2 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 text-[11px] leading-snug">
@@ -446,66 +526,44 @@ export const SatelliteAlignPane: React.FC = () => {
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-              Draggable Pins ({track?.landmarks.length ?? 0} / 3+ min)
-            </span>
-            {(track?.landmarks.length ?? 0) > 0 && (
-              <button
-                onClick={clearLandmarks}
-                className="text-[11px] text-slate-400 hover:text-red-400"
-              >
-                Clear All
-              </button>
-            )}
-          </div>
-
-          <p className="text-[11px] text-slate-400 leading-snug">
-            Drag any numbered pin on the <b>Satellite Map</b> or <b>Drone Video</b> to adjust its
-            exact position, or click <b>Add Pin</b> for manual pairs.
-          </p>
-
-          {(track?.landmarks ?? []).map((lm, i) => (
-            <div
-              key={lm.id}
-              className="flex items-center justify-between px-2 py-1.5 rounded bg-surface border border-border"
-            >
-              <div>
-                <span className="font-semibold text-amber-300 mr-1.5">#{i + 1}</span>
-                <span className="text-slate-300 font-mono text-[10px]">
-                  F{lm.frameIndex} ({Math.round(lm.pixelX)}, {Math.round(lm.pixelY)})
-                </span>
-              </div>
-              <button
-                onClick={() => removeLandmark(lm.id)}
-                className="text-slate-500 hover:text-red-400"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-
           {solveError && (
             <div className="p-2 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-[11px]">
               {solveError}
             </div>
           )}
 
-          <button
-            disabled={!track || track.landmarks.length < 3 || solving}
-            onClick={handleSolveAlignment}
-            className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-red-600 hover:bg-red-500 disabled:bg-slate-700 disabled:text-slate-400 font-semibold text-white transition"
-          >
-            <Wand2 className="w-3.5 h-3.5" />
-            {solving ? 'Solving 3D Alignment...' : 'Solve 3D Alignment from Pins'}
-          </button>
+          {/* Track Stabilization / Smoothing Slider (75% Default) */}
+          {track && (
+            <div className="p-2.5 rounded bg-surface border border-border space-y-1.5">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-200 font-medium">Track Smoothing</span>
+                <span className="font-mono text-emerald-300">
+                  {Math.round((track.smoothingStrength ?? 0.75) * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={track.smoothingStrength ?? 0.75}
+                onChange={(e) => setTrackSmoothing(parseFloat(e.target.value))}
+                className="w-full h-1.5"
+              />
+              <div className="flex justify-between text-[10px] text-slate-500">
+                <span>Raw (0%)</span>
+                <span>75% Default</span>
+                <span>Max (100%)</span>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Live 3D Fine-Tune & Canopy Height Offset */}
+        {/* Manual Fine-Tune & Canopy Offset */}
         <div className="pt-3 border-t border-border space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-              Live 3D Fine-Tune & Canopy Offset
+              Lot Position & Fine-Tune
             </span>
             <button
               onClick={resetManualNudge}
@@ -514,6 +572,11 @@ export const SatelliteAlignPane: React.FC = () => {
               <RotateCcw className="w-3 h-3" /> Reset
             </button>
           </div>
+
+          <p className="text-[11px] text-slate-400 leading-snug">
+            <b>Drag directly on the lot</b> in the video to move it (<b>Shift+Drag</b> scales,{' '}
+            <b>Alt+Drag</b> rotates, <b>Ctrl+Z</b> undoes).
+          </p>
 
           {[
             { label: 'Canopy / Height (Z)', idx: 2, min: -80, max: 80, step: 0.5, unit: 'm' },
@@ -544,9 +607,9 @@ export const SatelliteAlignPane: React.FC = () => {
           ))}
 
           {[
-            { label: 'Yaw Fine-Rotate', idx: 2, min: -25, max: 25, step: 0.2 },
-            { label: 'Pitch Fine-Tilt', idx: 0, min: -15, max: 15, step: 0.2 },
-            { label: 'Roll Fine-Tilt', idx: 1, min: -15, max: 15, step: 0.2 },
+            { label: 'Yaw Rotate', idx: 2, min: -25, max: 25, step: 0.2 },
+            { label: 'Pitch Tilt', idx: 0, min: -15, max: 15, step: 0.2 },
+            { label: 'Roll Tilt', idx: 1, min: -15, max: 15, step: 0.2 },
           ].map((rot) => (
             <div key={rot.label} className="space-y-1">
               <div className="flex justify-between text-[11px]">
@@ -586,6 +649,97 @@ export const SatelliteAlignPane: React.FC = () => {
               className="w-full h-1.5"
             />
           </div>
+        </div>
+
+        {/* Collapsible Advanced Section: Manual Pins & Deep Visual SfM */}
+        <div className="pt-3 border-t border-border">
+          <button
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="w-full flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400 hover:text-slate-200 font-semibold py-1"
+          >
+            <span>Advanced: Manual Pins & Deep SfM</span>
+            {advancedOpen ? (
+              <ChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {advancedOpen && (
+            <div className="mt-2.5 space-y-2.5">
+              <div className="grid grid-cols-2 gap-1.5">
+                {hasDji && (
+                  <button
+                    disabled={calibrating}
+                    onClick={handleSnapRawTelemetry}
+                    className="flex items-center justify-center gap-1 py-1.5 px-2 rounded bg-surface border border-border hover:bg-slate-700 text-slate-200 text-[11px]"
+                  >
+                    <Compass className="w-3 h-3 text-emerald-400" />
+                    Reset DJI Raw
+                  </button>
+                )}
+                <button
+                  disabled={!project.sourceVideo}
+                  onClick={handleDeepVisualSfm}
+                  className="flex items-center justify-center gap-1 py-1.5 px-2 rounded bg-surface border border-border hover:bg-slate-700 text-slate-200 text-[11px]"
+                >
+                  <Sparkles className="w-3 h-3 text-indigo-400" />
+                  Deep 3D SfM
+                </button>
+              </div>
+
+              <button
+                disabled={!track || !project.sourceVideo || !project.originWgs84 || autoMatching}
+                onClick={handleAutoMatchSingleFrame}
+                className="w-full py-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-200 text-[11px]"
+              >
+                {autoMatching ? 'Matching Current Frame...' : 'Drop Pins on Current Frame'}
+              </button>
+
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-slate-400">
+                  Pins ({track?.landmarks.length ?? 0} / 3+ min)
+                </span>
+                {(track?.landmarks.length ?? 0) > 0 && (
+                  <button
+                    onClick={clearLandmarks}
+                    className="text-[10px] text-slate-400 hover:text-red-400"
+                  >
+                    Clear All
+                  </button>
+                )}
+              </div>
+
+              {(track?.landmarks ?? []).map((lm, i) => (
+                <div
+                  key={lm.id}
+                  className="flex items-center justify-between px-2 py-1 rounded bg-surface border border-border"
+                >
+                  <div>
+                    <span className="font-semibold text-amber-300 mr-1.5">#{i + 1}</span>
+                    <span className="text-slate-300 font-mono text-[10px]">
+                      F{lm.frameIndex} ({Math.round(lm.pixelX)}, {Math.round(lm.pixelY)})
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => removeLandmark(lm.id)}
+                    className="text-slate-500 hover:text-red-400"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+
+              <button
+                disabled={!track || track.landmarks.length < 3 || solving}
+                onClick={handleSolveAlignment}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-red-600 hover:bg-red-500 disabled:bg-slate-700 disabled:text-slate-400 font-semibold text-white text-[11px]"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                {solving ? 'Solving...' : 'Solve Alignment from Pins'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

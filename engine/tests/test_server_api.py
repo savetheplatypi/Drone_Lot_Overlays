@@ -98,3 +98,26 @@ def test_instant_telemetry_preview_and_auto_match_on_lot901():
     contours = tc.json()["contours"]
     assert len(contours) >= 15
     print(f"Generated {len(contours)} 3D DEM topo contour polylines around Lot 901")
+
+    # 5. Multi-frame 3-frame DJI + Satellite auto-calibration across F0..F1400
+    cal = client.post(
+        "/align/auto-calibrate",
+        json={
+            "videoPath": LOT901_CLIP,
+            "originWgs84": origin,
+            "lotVerticesWgs84": lot["verticesWgs84"],
+            "startFrame": 0,
+            "endFrame": 1400,
+            "numSampleFrames": 3,
+        },
+    )
+    assert cal.status_code == 200
+    cdata = cal.json()
+    assert cdata["available"] is True
+    assert len(cdata["frames"]) > 2000
+    print(
+        f"3-Frame Auto-Calibrate: frames={cdata['sampledFrames']} | "
+        f"visualMatches={cdata['visualMatchCount']} | "
+        f"posOffset={cdata['posOffsetEnu']}m | yprOffset={cdata['yprOffsetDeg']}deg | "
+        f"rmse={cdata['reprojectionErrorPx']}px"
+    )

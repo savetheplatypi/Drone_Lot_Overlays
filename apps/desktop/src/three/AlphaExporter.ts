@@ -75,7 +75,7 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
       }
 
       const fIdx = startFrame + i;
-      const pose = getSmoothedPoseForFrame(track.frames, fIdx, track.smoothingStrength ?? 0.35);
+      const pose = getSmoothedPoseForFrame(track.frames, fIdx, track.smoothingStrength ?? 0.75);
       if (pose) {
         scene.applyCameraPose(pose);
       }

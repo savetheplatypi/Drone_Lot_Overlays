@@ -16,6 +16,7 @@ import {
 import type { LotFeature, LotProject } from '@shared/schema/project.schema';
 import { useProjectStore } from './store/projectStore';
 import {
+  autoCalibrateTrack,
   checkEngineHealth,
   fetchTelemetryPreview,
   generatePreviewProxy,
@@ -88,11 +89,41 @@ export const App: React.FC = () => {
     };
   }, [setAvailableFonts]);
 
-  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z Undo/Redo shortcuts
+  // Global shortcuts: Spacebar (Play/Pause), Left/Right Arrow (Frame step), Ctrl+Z / Ctrl+Y (Undo/Redo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        const st = useProjectStore.getState();
+        if (st.project.sourceVideo) {
+          st.setIsPlaying(!st.isPlaying);
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const st = useProjectStore.getState();
+        if (!st.project.sourceVideo) return;
+        st.setIsPlaying(false);
+        const step = e.shiftKey ? 10 : 1;
+        const maxF = Math.max(1, st.project.sourceVideo.frameCount - 1);
+        const nextF =
+          e.key === 'ArrowRight'
+            ? Math.min(maxF, st.currentFrame + step)
+            : Math.max(0, st.currentFrame - step);
+        st.setCurrentFrame(nextF, true);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) {
@@ -123,12 +154,13 @@ export const App: React.FC = () => {
             frames: prev.frames,
             landmarks: [],
             manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+            smoothingStrength: 0.75,
           },
           null,
           prev.originWgs84
         );
         setStatusBanner(
-          'Instant DJI 3D Telemetry Preview active! Scrub to inspect the lot, or click "3. Track 3D Camera" for sub-pixel lock.'
+          'DJI 3D Telemetry locked at 75% smoothing! Click & drag the lot to fine-tune, or hit "3. Auto-Track & Align" for multi-frame satellite calibration.'
         );
       }
     } catch {
@@ -227,10 +259,71 @@ export const App: React.FC = () => {
 
   const handleRunTrack = async () => {
     if (!project.sourceVideo) return;
-    setTrackProgress({ active: true, progress: 0.02, message: 'Starting 3D camera tracker...' });
+    const video = project.sourceVideo;
+
+    // Fast 1-click path for DJI clips: snap to 3-axis gimbal telemetry (75% smoothing)
+    // AND run 3-frame 3D satellite auto-calibration (~5 seconds, zero drift, batch-ready!).
+    if (video.hasEmbeddedDjiTelemetry || video.srtTelemetryPath) {
+      setTrackProgress({
+        active: true,
+        progress: 0.35,
+        message: 'Snapping DJI 3-axis gimbal telemetry & running 3-frame satellite auto-calibration...',
+      });
+      try {
+        const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
+        const cal = await autoCalibrateTrack({
+          videoPath: video.path,
+          originWgs84: project.originWgs84,
+          lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
+          startFrame: trimStartFrame,
+          endFrame: trimEndFrame,
+          numSampleFrames: 3,
+          satelliteProvider: project.mapSettings.satelliteProvider,
+          demProvider: project.mapSettings.demProvider,
+          mapboxToken: project.mapSettings.mapboxToken,
+        });
+
+        if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
+          useProjectStore.getState().pushUndoSnapshot();
+          setCameraTrack(
+            {
+              status: 'geo_aligned',
+              intrinsics: cal.intrinsics,
+              frames: cal.frames,
+              landmarks: cal.landmarks ?? [],
+              manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+              smoothingStrength: 0.75,
+              reprojectionErrorPx: cal.reprojectionErrorPx ?? null,
+            },
+            null,
+            cal.originWgs84
+          );
+          const off = cal.posOffsetEnu;
+          const ypr = cal.yprOffsetDeg;
+          const summary =
+            (cal.visualMatchCount ?? 0) >= 4 && off && ypr
+              ? `Auto-calibrated across ${cal.sampledFrames?.length ?? 3} frames (${cal.visualMatchCount} satellite matches, alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°) at 75% smoothing.`
+              : 'Snapped to 3-axis gimbal DJI telemetry at 75% smoothing. Drag the lot directly to fine-tune.';
+          setTrackProgress({ active: false, progress: 1, message: summary });
+          setStatusBanner(summary);
+          return;
+        }
+      } catch (err) {
+        setTrackProgress({
+          active: false,
+          progress: 0,
+          message: 'Auto-calibration failed',
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+
+    // Fallback for non-DJI / stripped clips: full visual 3D camera tracker (pycolmap SfM)
+    setTrackProgress({ active: true, progress: 0.02, message: 'Starting visual 3D camera tracker...' });
     try {
       const { jobId } = await startTrackingJob({
-        videoPath: project.sourceVideo.path,
+        videoPath: video.path,
         startFrame: trimStartFrame,
         endFrame: trimEndFrame,
         originWgs84: project.originWgs84,
@@ -254,6 +347,7 @@ export const App: React.FC = () => {
           return;
         }
         if (st.status === 'completed' && st.result) {
+          useProjectStore.getState().pushUndoSnapshot();
           setCameraTrack(
             {
               status: st.result.status,
@@ -262,6 +356,7 @@ export const App: React.FC = () => {
               frames: st.result.frames,
               landmarks: [],
               manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+              smoothingStrength: 0.75,
               reprojectionErrorPx: st.result.reprojectionErrorPx,
               telemetryScaleMeters: st.result.telemetryScaleMeters,
             },
@@ -360,8 +455,8 @@ export const App: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             {trackProgress.active
-              ? `Tracking ${Math.round(trackProgress.progress * 100)}%`
-              : '3. Track 3D Camera'}
+              ? `Aligning ${Math.round(trackProgress.progress * 100)}%`
+              : '3. Auto-Track & Align'}
           </button>
 
           <button
