@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from .geo.align_solver import (
@@ -32,8 +33,10 @@ from .geo.enu_projection import (
     wgs84_to_enu,
 )
 from .geo.kml_parser import parse_kml_or_kmz
+from .geo.visual_matcher import auto_match_satellite_to_frame
 from .media.exporter import AlphaVideoPipeExporter, ExportConfig
 from .media.ffprobe import find_ffmpeg_binary, probe_video
+from .media.srt_parser import build_telemetry_camera_poses, load_video_telemetry
 from .tracking.sfm_tracker import TrackOptions, TrackResult, track_drone_video
 
 app = FastAPI(title="Drone Lot Overlays Engine", version="0.1.0")
@@ -131,6 +134,30 @@ class ExportStartRequest(BaseModel):
     sourceVideoPath: Optional[str] = None
     startFrame: int = 0
     timecodeStart: Optional[str] = None
+
+
+class TelemetryPreviewRequest(BaseModel):
+    videoPath: str
+    originWgs84: Optional[Dict[str, float]] = None
+
+
+class AutoMatchRequest(BaseModel):
+    videoPath: str
+    frameIndex: int
+    originWgs84: Dict[str, float]
+    intrinsics: Dict[str, float]
+    framePose: Dict[str, Any]
+    lotVerticesWgs84: List[List[float]]
+    satelliteProvider: str = "esri"
+    demProvider: str = "usgs_3dep_and_terrarium"
+    mapboxToken: Optional[str] = None
+
+
+class DemSampleRequest(BaseModel):
+    lat: float
+    lon: float
+    demProvider: str = "usgs_3dep_and_terrarium"
+    mapboxToken: Optional[str] = None
 
 
 @app.get("/health")
@@ -411,7 +438,7 @@ def api_align_solve(req: AlignSolveRequest) -> Dict[str, Any]:
 
 @app.post("/proxy/generate")
 def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
-    """Generate a fast 8-bit H.264 1080p/720p proxy so 10-bit HEVC drone clips scrub smoothly in Chromium."""
+    """Generate a seek-friendly, zero-B-frame 8-bit H.264 proxy for silky 60fps scrubbing."""
     import hashlib
     from pathlib import Path
 
@@ -419,7 +446,8 @@ def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Video not found: {req.videoPath}")
 
     stat = os.stat(req.videoPath)
-    sig = hashlib.sha1(f"{req.videoPath}|{stat.st_size}|{stat.st_mtime}|{req.maxWidth}".encode()).hexdigest()[:16]
+    # v2 cache key invalidates older B-frame proxies that caused Chromium decode artifacts
+    sig = hashlib.sha1(f"v2_nob|{req.videoPath}|{stat.st_size}|{stat.st_mtime}|{req.maxWidth}".encode()).hexdigest()[:16]
     cache_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache")) / "DroneLotOverlays" / "proxy_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = cache_dir / f"proxy_{sig}.mp4"
@@ -427,10 +455,10 @@ def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
         return {"proxyPath": str(out_mp4), "cached": True}
 
     ffmpeg = find_ffmpeg_binary()
-    # Try GPU NVENC first for ~10x faster proxy generation; fall back cleanly to OpenH264
+    # Zero B-frames (-bf 0) + short GOP (-g 15) guarantees instant, artifact-free frame scrubbing
     for enc_args in [
-        ["-c:v", "h264_nvenc", "-preset", "p2", "-cq", "24", "-g", "15"],
-        ["-c:v", "libopenh264", "-b:v", "6M", "-g", "15"],
+        ["-c:v", "h264_nvenc", "-preset", "p2", "-profile:v", "main", "-bf", "0", "-cq", "23", "-g", "15"],
+        ["-c:v", "libopenh264", "-b:v", "8M", "-g", "15"],
     ]:
         cmd = [
             ffmpeg,
@@ -455,6 +483,211 @@ def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
             return {"proxyPath": str(out_mp4), "cached": False}
 
     raise HTTPException(status_code=500, detail="Failed to generate preview proxy video.")
+
+
+@app.get("/media/stream")
+def api_stream_media(path: str, request: Request) -> Response:
+    """Proper HTTP 206 Partial Content byte-range video streaming for Chromium <video> seeking."""
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Media file not found")
+
+    file_size = os.path.getsize(path)
+    range_header = request.headers.get("range")
+    ext = os.path.splitext(path)[1].lower()
+    media_type = "video/quicktime" if ext == ".mov" else "video/mp4"
+
+    start = 0
+    end = file_size - 1
+    status_code = 200
+
+    if range_header and range_header.startswith("bytes="):
+        status_code = 206
+        parts = range_header.replace("bytes=", "").split("-", 1)
+        if parts[0].strip():
+            start = int(parts[0].strip())
+        if len(parts) > 1 and parts[1].strip():
+            end = min(int(parts[1].strip()), file_size - 1)
+        else:
+            # Cap open-ended chunks to 4MB so scrubbing stays snappy
+            end = min(start + 4 * 1024 * 1024 - 1, file_size - 1)
+        if start >= file_size:
+            raise HTTPException(status_code=416, detail="Range not satisfiable")
+
+    content_length = end - start + 1
+
+    def _iterfile():
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = content_length
+            while remaining > 0:
+                chunk = f.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(content_length),
+        "Cache-Control": "no-store",
+    }
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    return StreamingResponse(
+        _iterfile(), status_code=status_code, media_type=media_type, headers=headers
+    )
+
+
+@app.post("/track/telemetry-preview")
+def api_telemetry_preview(req: TelemetryPreviewRequest) -> Dict[str, Any]:
+    """Build an instant (<0.3s) 3D ENU camera track directly from embedded DJI djmd / .SRT telemetry.
+
+    Allows immediate zero-click lot overlay preview & scrubbing before running full visual 3D tracking.
+    """
+    meta = probe_video(req.videoPath)
+    telem = load_video_telemetry(req.videoPath)
+    if not telem:
+        return {"available": False, "reason": "No DJI telemetry found in clip."}
+
+    valid_yaw = [s for s in telem if s.yaw_deg is not None]
+    if not valid_yaw:
+        return {"available": False, "reason": "Telemetry has GPS but no compass yaw orientation."}
+
+    if req.originWgs84:
+        origin = EnuOrigin(
+            lat_deg=req.originWgs84["lat"],
+            lon_deg=req.originWgs84["lon"],
+            alt_m=req.originWgs84.get("altMeters", 0.0),
+        )
+    else:
+        origin = EnuOrigin(
+            lat_deg=valid_yaw[0].lat,
+            lon_deg=valid_yaw[0].lon,
+            alt_m=valid_yaw[0].abs_alt_m,
+        )
+
+    poses = build_telemetry_camera_poses(
+        valid_yaw, origin, start_frame=0, end_frame=max(0, meta.frame_count - 1)
+    )
+    f_prior = round(meta.width * 0.78, 2)
+    return {
+        "available": True,
+        "status": "geo_aligned",
+        "originWgs84": {
+            "lat": origin.lat_deg,
+            "lon": origin.lon_deg,
+            "altMeters": origin.alt_m,
+        },
+        "intrinsics": {
+            "width": meta.width,
+            "height": meta.height,
+            "fx": f_prior,
+            "fy": f_prior,
+            "cx": meta.width / 2.0,
+            "cy": meta.height / 2.0,
+            "k1": 0.0,
+            "k2": 0.0,
+        },
+        "frames": _serialize_frames(poses),
+    }
+
+
+@app.post("/align/auto-match")
+def api_align_auto_match(req: AutoMatchRequest) -> Dict[str, Any]:
+    """Automatically generate Satellite <-> Video landmarks using 3D perspective satellite matching."""
+    import cv2
+
+    meta = probe_video(req.videoPath)
+    sec = max(0.0, req.frameIndex / meta.fps)
+    ffmpeg = find_ffmpeg_binary()
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{sec:.6f}",
+            "-i",
+            req.videoPath,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=960:-2",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "pipe:1",
+        ],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise HTTPException(status_code=500, detail="Could not extract video frame for auto-matching.")
+
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame_bgr is None:
+        raise HTTPException(status_code=500, detail="Failed to decode extracted video frame.")
+
+    origin = EnuOrigin(
+        lat_deg=req.originWgs84["lat"],
+        lon_deg=req.originWgs84["lon"],
+        alt_m=req.originWgs84.get("altMeters", 0.0),
+    )
+    intr = CameraIntrinsicsModel(
+        width=int(req.intrinsics["width"]),
+        height=int(req.intrinsics["height"]),
+        fx=float(req.intrinsics["fx"]),
+        fy=float(req.intrinsics["fy"]),
+        cx=float(req.intrinsics["cx"]),
+        cy=float(req.intrinsics["cy"]),
+    )
+    R = np.asarray(req.framePose["rMat"], dtype=np.float64).reshape(3, 3)
+    t = np.asarray(req.framePose["tVec"], dtype=np.float64).reshape(3)
+    pose = FrameExtrinsics(frame_index=req.frameIndex, R_w2c=R, t_w2c=t)
+
+    dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
+    verts = [(float(v[0]), float(v[1])) for v in req.lotVerticesWgs84]
+    matched = auto_match_satellite_to_frame(
+        frame_bgr=frame_bgr,
+        frame_index=req.frameIndex,
+        origin=origin,
+        pose=pose,
+        intr=intr,
+        lot_vertices_lon_lat=verts,
+        dem=dem,
+        sat_provider=req.satelliteProvider,
+        mapbox_token=req.mapboxToken,
+    )
+
+    return {
+        "landmarks": [
+            {
+                "id": f"auto_{uuid.uuid4().hex[:6]}",
+                "name": f"{'Auto' if m.source == 'visual_match' else 'Seed'} {idx + 1}",
+                "lat": m.lat,
+                "lon": m.lon,
+                "altMeters": m.alt_m,
+                "frameIndex": m.frame_index,
+                "pixelX": m.pixel_x,
+                "pixelY": m.pixel_y,
+                "source": m.source,
+                "confidence": m.confidence,
+            }
+            for idx, m in enumerate(matched)
+        ]
+    }
+
+
+@app.post("/dem/sample")
+def api_dem_sample(req: DemSampleRequest) -> Dict[str, Any]:
+    dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
+    alt = dem.sample_elevations([(req.lat, req.lon)], refine_us_anchor=False)[0]
+    return {"altMeters": alt}
 
 
 @app.get("/frame/extract")

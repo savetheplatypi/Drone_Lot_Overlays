@@ -15,6 +15,7 @@ import type { LotFeature, LotProject } from '@shared/schema/project.schema';
 import { useProjectStore } from './store/projectStore';
 import {
   checkEngineHealth,
+  fetchTelemetryPreview,
   generatePreviewProxy,
   parseKmlFile,
   pollTrackStatus,
@@ -39,6 +40,8 @@ export const App: React.FC = () => {
     trackProgress,
     setProject,
     setSourceVideo,
+    setProxyVideoPath,
+    setProxyLoading,
     setKmlData,
     setCameraTrack,
     setInspectorTab,
@@ -79,26 +82,66 @@ export const App: React.FC = () => {
     };
   }, [setAvailableFonts]);
 
+  const tryInstantTelemetryPreview = async (
+    videoPath: string,
+    originWgs84?: { lat: number; lon: number; altMeters: number } | null
+  ) => {
+    try {
+      const prev = await fetchTelemetryPreview(videoPath, originWgs84);
+      if (prev.available && prev.intrinsics && prev.frames && prev.frames.length > 0) {
+        setCameraTrack(
+          {
+            status: 'geo_aligned',
+            intrinsics: prev.intrinsics,
+            frames: prev.frames,
+            landmarks: [],
+            manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
+          },
+          null,
+          prev.originWgs84
+        );
+        setStatusBanner(
+          'Instant DJI 3D Telemetry Preview active! Scrub to inspect the lot, or click "3. Track 3D Camera" for sub-pixel lock.'
+        );
+      }
+    } catch {
+      // Optional preview; ignore if clip has no DJI telemetry
+    }
+  };
+
   const handleOpenVideo = async () => {
     if (!window.lotDesktop) return;
     const videoPath = await window.lotDesktop.openVideoDialog();
     if (!videoPath) return;
-    setStatusBanner('Probing video & generating fast 8-bit preview proxy...');
+    setStatusBanner('Probing video & building seek-friendly 60fps preview proxy...');
+    setProxyLoading(true);
     try {
       const meta = await probeVideoFile(videoPath);
       setSourceVideo(meta, null);
-      // Generate smooth proxy in background so 10-bit 4K HEVC DJI clips play cleanly
+
+      // Kick off instant DJI telemetry preview if KML is already loaded
+      const currOrigin = useProjectStore.getState().project.originWgs84;
+      if (meta.hasEmbeddedDjiTelemetry || meta.srtTelemetryPath) {
+        tryInstantTelemetryPreview(videoPath, currOrigin);
+      }
+
+      // Generate zero-B-frame proxy so 10-bit 4K HEVC DJI clips play & scrub cleanly
       generatePreviewProxy(videoPath)
         .then((p) => {
-          setSourceVideo(meta, p.proxyPath);
+          setProxyVideoPath(p.proxyPath);
+          setProxyLoading(false);
           setStatusBanner(
             meta.hasEmbeddedDjiTelemetry
-              ? 'Video ready (Embedded DJI telemetry detected for auto-alignment!)'
-              : 'Video ready.'
+              ? 'Smooth preview ready (Embedded DJI telemetry detected — instant 3D lot preview enabled!)'
+              : 'Smooth preview ready.'
           );
         })
-        .catch(() => setStatusBanner('Video loaded (direct playback mode).'));
+        .catch(() => {
+          setProxyLoading(false);
+          setStatusBanner('Video loaded (proxy generation failed; check FFmpeg).');
+        });
     } catch (err) {
+      setProxyLoading(false);
       setStatusBanner(`Failed to open video: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
@@ -128,6 +171,16 @@ export const App: React.FC = () => {
       }));
       setKmlData(kmlPath, parsed.originWgs84, lots);
       setStatusBanner(`Loaded ${lots.length} lot(s) draped onto 3D terrain elevation.`);
+
+      // If a DJI video is already loaded (and not visually SfM-tracked yet), snap instant telemetry preview!
+      const st = useProjectStore.getState().project;
+      if (
+        st.sourceVideo &&
+        (st.sourceVideo.hasEmbeddedDjiTelemetry || st.sourceVideo.srtTelemetryPath) &&
+        (!st.cameraTrack || !st.cameraTrack.sfmFrames?.length)
+      ) {
+        await tryInstantTelemetryPreview(st.sourceVideo.path, parsed.originWgs84);
+      }
     } catch (err) {
       setStatusBanner(`KML Error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -209,9 +262,13 @@ export const App: React.FC = () => {
     const loaded = (await window.lotDesktop.readJsonFile(file)) as LotProject;
     setProject(loaded, file);
     if (loaded.sourceVideo?.path) {
+      setProxyLoading(true);
       generatePreviewProxy(loaded.sourceVideo.path)
-        .then((p) => setSourceVideo(loaded.sourceVideo!, p.proxyPath))
-        .catch(() => {});
+        .then((p) => {
+          setProxyVideoPath(p.proxyPath);
+          setProxyLoading(false);
+        })
+        .catch(() => setProxyLoading(false));
     }
     setStatusBanner(`Opened project ${file}`);
   };

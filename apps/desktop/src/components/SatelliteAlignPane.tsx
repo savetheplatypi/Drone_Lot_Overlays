@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
-import { Crosshair, MapPin, RotateCcw, Trash2, Wand2 } from 'lucide-react';
+import { Crosshair, MapPin, RotateCcw, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import type { MapProviderSettings } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
-import { solveLandmarkAlignment } from '../services/sidecarClient';
+import {
+  autoMatchLandmarks,
+  sampleDemAltitude,
+  solveLandmarkAlignment,
+} from '../services/sidecarClient';
 
 function buildSatelliteTileUrl(settings: MapProviderSettings): string[] {
   switch (settings.satelliteProvider) {
@@ -27,9 +31,7 @@ function buildSatelliteTileUrl(settings: MapProviderSettings): string[] {
       break;
     case 'google':
       if (settings.googleMapsKey) {
-        return [
-          `https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}`,
-        ];
+        return [`https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}`];
       }
       break;
     case 'custom':
@@ -38,7 +40,6 @@ function buildSatelliteTileUrl(settings: MapProviderSettings): string[] {
       }
       break;
   }
-  // Free zero-config default: Esri World Imagery
   return [
     'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
   ];
@@ -48,8 +49,11 @@ export const SatelliteAlignPane: React.FC = () => {
   const {
     project,
     activeTrackJobId,
+    currentFrame,
     pendingLandmark,
     setPendingLandmark,
+    updateLandmark,
+    setLandmarks,
     removeLandmark,
     clearLandmarks,
     setCameraTrack,
@@ -63,6 +67,8 @@ export const SatelliteAlignPane: React.FC = () => {
 
   const [pickMode, setPickMode] = useState(false);
   const [solving, setSolving] = useState(false);
+  const [autoMatching, setAutoMatching] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [solveError, setSolveError] = useState<string | null>(null);
 
   const track = project.cameraTrack;
@@ -75,7 +81,7 @@ export const SatelliteAlignPane: React.FC = () => {
 
     const center: [number, number] = project.originWgs84
       ? [project.originWgs84.lon, project.originWgs84.lat]
-      : [-111.423, 45.243]; // Big Sky default
+      : [-111.423, 45.243];
 
     const map = new maplibregl.Map({
       container,
@@ -102,7 +108,12 @@ export const SatelliteAlignPane: React.FC = () => {
       map.remove();
       mapRef.current = null;
     };
-  }, [project.mapSettings.satelliteProvider, project.mapSettings.mapboxToken, project.mapSettings.maptilerKey, project.mapSettings.customSatelliteUrl]);
+  }, [
+    project.mapSettings.satelliteProvider,
+    project.mapSettings.mapboxToken,
+    project.mapSettings.maptilerKey,
+    project.mapSettings.customSatelliteUrl,
+  ]);
 
   // Draw KML lot polygons on the satellite map and fit bounds
   useEffect(() => {
@@ -114,7 +125,12 @@ export const SatelliteAlignPane: React.FC = () => {
         .filter((l) => l.verticesWgs84.length >= 3)
         .map((lot) => ({
           type: 'Feature' as const,
-          properties: { id: lot.id, name: lot.name, color: lot.style.fillColor, visible: lot.visible },
+          properties: {
+            id: lot.id,
+            name: lot.name,
+            color: lot.style.fillColor,
+            visible: lot.visible,
+          },
           geometry: {
             type: 'Polygon' as const,
             coordinates: [[...lot.verticesWgs84, lot.verticesWgs84[0]]],
@@ -183,7 +199,7 @@ export const SatelliteAlignPane: React.FC = () => {
     };
   }, [pickMode, setPendingLandmark]);
 
-  // Render landmark pins on satellite map
+  // Render DRAGGABLE landmark pins on satellite map
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -194,9 +210,30 @@ export const SatelliteAlignPane: React.FC = () => {
     lms.forEach((lm, idx) => {
       const el = document.createElement('div');
       el.className =
-        'w-5 h-5 rounded-full bg-amber-400 border-2 border-white text-[10px] font-bold text-black flex items-center justify-center shadow';
+        'w-6 h-6 rounded-full bg-amber-400 border-2 border-white text-[10px] font-bold text-black flex items-center justify-center shadow-md cursor-grab active:cursor-grabbing';
       el.textContent = String(idx + 1);
-      const marker = new maplibregl.Marker({ element: el }).setLngLat([lm.lon, lm.lat]).addTo(map);
+      el.title = `Drag Pin #${idx + 1} on satellite map to reposition`;
+
+      const marker = new maplibregl.Marker({ element: el, draggable: true })
+        .setLngLat([lm.lon, lm.lat])
+        .addTo(map);
+
+      marker.on('dragend', async () => {
+        const ll = marker.getLngLat();
+        updateLandmark(lm.id, { lat: ll.lat, lon: ll.lng });
+        try {
+          const { altMeters } = await sampleDemAltitude(
+            ll.lat,
+            ll.lng,
+            project.mapSettings.demProvider,
+            project.mapSettings.mapboxToken
+          );
+          updateLandmark(lm.id, { altMeters });
+        } catch {
+          // Keep existing elevation if offline
+        }
+      });
+
       markersRef.current.push(marker);
     });
 
@@ -209,7 +246,50 @@ export const SatelliteAlignPane: React.FC = () => {
         .addTo(map);
       markersRef.current.push(marker);
     }
-  }, [track?.landmarks, pendingLandmark]);
+  }, [track?.landmarks, pendingLandmark, updateLandmark, project.mapSettings]);
+
+  const handleAutoMatch = async () => {
+    if (!track || !project.sourceVideo || !project.originWgs84) return;
+    const pose =
+      track.frames.find((f) => f.frameIndex === currentFrame) ??
+      track.frames[Math.min(track.frames.length - 1, Math.max(0, currentFrame))];
+    if (!pose || !pose.rMat || !pose.tVec) return;
+
+    setAutoMatching(true);
+    setSolveError(null);
+    setStatusMsg('Rendering 3D satellite view & matching visual landmarks...');
+    try {
+      const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
+      const res = await autoMatchLandmarks({
+        videoPath: project.sourceVideo.path,
+        frameIndex: currentFrame,
+        originWgs84: project.originWgs84,
+        intrinsics: track.intrinsics,
+        framePose: pose,
+        lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
+        satelliteProvider: project.mapSettings.satelliteProvider,
+        demProvider: project.mapSettings.demProvider,
+        mapboxToken: project.mapSettings.mapboxToken,
+      });
+
+      if (res.landmarks.length > 0) {
+        const visualCount = res.landmarks.filter((l) => l.source === 'visual_match').length;
+        setLandmarks(res.landmarks);
+        setStatusMsg(
+          visualCount >= 3
+            ? `Auto-matched ${visualCount} visual satellite landmarks! Drag any pin to tweak, then click Solve.`
+            : `Placed ${res.landmarks.length} draggable seed pins from current 3D pose. Drag pins onto exact road/lot corners, then click Solve.`
+        );
+      } else {
+        setStatusMsg('No visible landmarks found on this frame — scrub to a frame showing the lot.');
+      }
+    } catch (err) {
+      setSolveError(err instanceof Error ? err.message : String(err));
+      setStatusMsg(null);
+    } finally {
+      setAutoMatching(false);
+    }
+  };
 
   const handleSolveAlignment = async () => {
     if (!track || !project.originWgs84 || track.landmarks.length < 3) return;
@@ -220,7 +300,7 @@ export const SatelliteAlignPane: React.FC = () => {
         jobId: activeTrackJobId ?? undefined,
         originWgs84: project.originWgs84,
         intrinsics: track.intrinsics,
-        sfmFrames: track.sfmFrames,
+        sfmFrames: track.sfmFrames && track.sfmFrames.length ? track.sfmFrames : track.frames,
         landmarks: track.landmarks,
         demProvider: project.mapSettings.demProvider,
         mapboxToken: project.mapSettings.mapboxToken,
@@ -231,6 +311,7 @@ export const SatelliteAlignPane: React.FC = () => {
         reprojectionErrorPx: res.reprojectionErrorPx,
         frames: res.frames,
       });
+      setStatusMsg(`3D Alignment locked (${res.reprojectionErrorPx.toFixed(2)}px RMSE).`);
     } catch (err) {
       setSolveError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -244,7 +325,7 @@ export const SatelliteAlignPane: React.FC = () => {
       <div className="p-2.5 border-b border-border flex items-center justify-between bg-[#14171d]">
         <span className="font-semibold text-slate-200 flex items-center gap-1.5">
           <MapPin className="w-3.5 h-3.5 text-red-400" />
-          Satellite Reference & Landmarks
+          Satellite & Alignment
         </span>
         <button
           disabled={!track}
@@ -256,19 +337,35 @@ export const SatelliteAlignPane: React.FC = () => {
           }`}
         >
           <Crosshair className="w-3.5 h-3.5" />
-          {pickMode ? 'Picking On' : 'Pick Landmarks'}
+          {pickMode ? 'Picking On' : 'Add Pin'}
         </button>
       </div>
 
-      <div ref={mapContainerRef} className="w-full h-56 bg-slate-900 border-b border-border" />
+      <div ref={mapContainerRef} className="w-full h-52 bg-slate-900 border-b border-border" />
 
       {/* Scrollable Alignment & 3D Nudge Controls */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4">
-        {/* Landmark Pairs */}
+        {/* Auto-Match + Landmark Pairs */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
+          <button
+            disabled={!track || !project.sourceVideo || !project.originWgs84 || autoMatching}
+            onClick={handleAutoMatch}
+            className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 disabled:text-slate-400 font-semibold text-white transition"
+            title="Renders a 3D perspective satellite view from the drone camera and matches features against the video frame"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {autoMatching ? 'Matching 3D Satellite ↔ Video...' : 'Auto-Match Landmarks (3D Sat ↔ Video)'}
+          </button>
+
+          {statusMsg && (
+            <div className="p-2 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 text-[11px] leading-snug">
+              {statusMsg}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-1">
             <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-              Landmark Pairs ({track?.landmarks.length ?? 0} / 3+ min)
+              Draggable Pins ({track?.landmarks.length ?? 0} / 3+ min)
             </span>
             {(track?.landmarks.length ?? 0) > 0 && (
               <button
@@ -281,9 +378,8 @@ export const SatelliteAlignPane: React.FC = () => {
           </div>
 
           <p className="text-[11px] text-slate-400 leading-snug">
-            Enable <b>Pick Landmarks</b>, click a road bend or corner on the satellite map, then
-            click the matching spot on the drone video. Add 3–4 points (across 2 frames if no DJI
-            telemetry).
+            Drag any numbered pin on the <b>Satellite Map</b> or <b>Drone Video</b> to adjust its
+            exact position, or click <b>Add Pin</b> for manual pairs.
           </p>
 
           {(track?.landmarks ?? []).map((lm, i) => (
@@ -318,7 +414,7 @@ export const SatelliteAlignPane: React.FC = () => {
             className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-red-600 hover:bg-red-500 disabled:bg-slate-700 disabled:text-slate-400 font-semibold text-white transition"
           >
             <Wand2 className="w-3.5 h-3.5" />
-            {solving ? 'Solving 3D Alignment...' : 'Solve 3D Geo-Alignment'}
+            {solving ? 'Solving 3D Alignment...' : 'Solve 3D Alignment from Pins'}
           </button>
         </div>
 
@@ -326,7 +422,7 @@ export const SatelliteAlignPane: React.FC = () => {
         <div className="pt-3 border-t border-border space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-              3D Fine-Tune & Canopy Offset
+              Live 3D Fine-Tune & Canopy Offset
             </span>
             <button
               onClick={resetManualNudge}
@@ -337,9 +433,9 @@ export const SatelliteAlignPane: React.FC = () => {
           </div>
 
           {[
-            { label: 'Canopy / Height (Z)', idx: 2, min: -60, max: 60, step: 0.5, unit: 'm' },
-            { label: 'East Offset (X)', idx: 0, min: -80, max: 80, step: 0.5, unit: 'm' },
-            { label: 'North Offset (Y)', idx: 1, min: -80, max: 80, step: 0.5, unit: 'm' },
+            { label: 'Canopy / Height (Z)', idx: 2, min: -80, max: 80, step: 0.5, unit: 'm' },
+            { label: 'East Offset (X)', idx: 0, min: -100, max: 100, step: 0.5, unit: 'm' },
+            { label: 'North Offset (Y)', idx: 1, min: -100, max: 100, step: 0.5, unit: 'm' },
           ].map((ctrl) => (
             <div key={ctrl.label} className="space-y-1">
               <div className="flex justify-between text-[11px]">
@@ -364,25 +460,33 @@ export const SatelliteAlignPane: React.FC = () => {
             </div>
           ))}
 
-          <div className="space-y-1">
-            <div className="flex justify-between text-[11px]">
-              <span className="text-slate-300">Yaw Fine-Rotate</span>
-              <span className="font-mono text-slate-400">{nudge.rotationDeg[2].toFixed(1)}°</span>
+          {[
+            { label: 'Yaw Fine-Rotate', idx: 2, min: -25, max: 25, step: 0.2 },
+            { label: 'Pitch Fine-Tilt', idx: 0, min: -15, max: 15, step: 0.2 },
+            { label: 'Roll Fine-Tilt', idx: 1, min: -15, max: 15, step: 0.2 },
+          ].map((rot) => (
+            <div key={rot.label} className="space-y-1">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-300">{rot.label}</span>
+                <span className="font-mono text-slate-400">
+                  {nudge.rotationDeg[rot.idx].toFixed(1)}°
+                </span>
+              </div>
+              <input
+                type="range"
+                min={rot.min}
+                max={rot.max}
+                step={rot.step}
+                value={nudge.rotationDeg[rot.idx]}
+                onChange={(e) => {
+                  const next = [...nudge.rotationDeg] as [number, number, number];
+                  next[rot.idx] = parseFloat(e.target.value);
+                  updateManualNudge({ rotationDeg: next });
+                }}
+                className="w-full h-1.5"
+              />
             </div>
-            <input
-              type="range"
-              min={-25}
-              max={25}
-              step={0.2}
-              value={nudge.rotationDeg[2]}
-              onChange={(e) => {
-                const next = [...nudge.rotationDeg] as [number, number, number];
-                next[2] = parseFloat(e.target.value);
-                updateManualNudge({ rotationDeg: next });
-              }}
-              className="w-full h-1.5"
-            />
-          </div>
+          ))}
 
           <div className="space-y-1">
             <div className="flex justify-between text-[11px]">

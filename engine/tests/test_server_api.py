@@ -40,3 +40,51 @@ def test_kml_parse_endpoint_on_real_kmz():
     assert "originWgs84" in data
     assert len(data["lots"]) >= 3
     assert len(data["lots"][0]["drapedVerticesEnu"]) >= 20
+
+
+@pytest.mark.skipif(
+    not (os.path.exists(LOT901_CLIP) and os.path.exists(YC_KMZ)),
+    reason="Real Lot 901 clip or KMZ not present",
+)
+def test_instant_telemetry_preview_and_auto_match_on_lot901():
+    kml = client.post("/kml/parse", json={"kmlPath": YC_KMZ}).json()
+    origin = kml["originWgs84"]
+    lot = kml["lots"][0]
+
+    # 1. Instant (<1s) zero-click telemetry preview track
+    tp = client.post(
+        "/track/telemetry-preview",
+        json={"videoPath": LOT901_CLIP, "originWgs84": origin},
+    )
+    assert tp.status_code == 200
+    tdata = tp.json()
+    assert tdata["available"] is True
+    assert len(tdata["frames"]) > 2000
+
+    # 2. Verify HTTP 206 byte-range streaming endpoint works cleanly
+    st = client.get(
+        "/media/stream",
+        params={"path": LOT901_CLIP},
+        headers={"Range": "bytes=0-1023"},
+    )
+    assert st.status_code == 206
+    assert st.headers.get("accept-ranges") == "bytes"
+    assert len(st.content) == 1024
+
+    # 3. Auto-Match 3D Satellite <-> Video on Frame 134
+    f134 = tdata["frames"][134]
+    am = client.post(
+        "/align/auto-match",
+        json={
+            "videoPath": LOT901_CLIP,
+            "frameIndex": 134,
+            "originWgs84": origin,
+            "intrinsics": tdata["intrinsics"],
+            "framePose": f134,
+            "lotVerticesWgs84": lot["verticesWgs84"],
+        },
+    )
+    assert am.status_code == 200
+    lms = am.json()["landmarks"]
+    assert len(lms) >= 4
+    print("Auto-matched landmarks on F134:", [(l["name"], l["source"], round(l["pixelX"]), round(l["pixelY"])) for l in lms])

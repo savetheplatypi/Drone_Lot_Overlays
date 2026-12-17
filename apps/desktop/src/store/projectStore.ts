@@ -46,8 +46,11 @@ export interface AppState {
   project: LotProject;
   projectFilePath: string | null;
   proxyVideoPath: string | null;
+  proxyLoading: boolean;
   activeTrackJobId: string | null;
   currentFrame: number;
+  /** Monotonic counter bumped only on explicit user scrub/step (not playback ticks) */
+  seekNonce: number;
   isPlaying: boolean;
   trimStartFrame: number;
   trimEndFrame: number;
@@ -65,9 +68,11 @@ export interface AppState {
   // Actions
   setProject: (proj: LotProject, filePath?: string | null) => void;
   setSourceVideo: (meta: SourceVideoMeta, proxyPath?: string | null) => void;
+  setProxyVideoPath: (proxyPath: string | null) => void;
+  setProxyLoading: (loading: boolean) => void;
   setKmlData: (kmlPath: string, origin: Wgs84Origin, lots: LotFeature[]) => void;
   setCameraTrack: (track: CameraTrackData, jobId?: string | null, originOverride?: Wgs84Origin | null) => void;
-  setCurrentFrame: (frame: number) => void;
+  setCurrentFrame: (frame: number, isUserSeek?: boolean) => void;
   setIsPlaying: (playing: boolean) => void;
   setTrimRange: (start: number, end: number) => void;
   setInspectorTab: (tab: 'align' | 'lots' | 'labels') => void;
@@ -89,6 +94,8 @@ export interface AppState {
   // Alignment & Nudge
   setPendingLandmark: (pt: PendingLandmarkPick | null) => void;
   addLandmark: (lm: LandmarkCorrespondence) => void;
+  updateLandmark: (id: string, patch: Partial<LandmarkCorrespondence>) => void;
+  setLandmarks: (lms: LandmarkCorrespondence[]) => void;
   removeLandmark: (id: string) => void;
   clearLandmarks: () => void;
   updateManualNudge: (patch: Partial<ManualNudge>) => void;
@@ -104,8 +111,10 @@ export const useProjectStore = create<AppState>((set) => ({
   project: createEmptyProject(),
   projectFilePath: null,
   proxyVideoPath: null,
+  proxyLoading: false,
   activeTrackJobId: null,
   currentFrame: 0,
+  seekNonce: 0,
   isPlaying: false,
   trimStartFrame: 0,
   trimEndFrame: 300,
@@ -150,6 +159,9 @@ export const useProjectStore = create<AppState>((set) => ({
       };
     }),
 
+  setProxyVideoPath: (proxyPath) => set({ proxyVideoPath: proxyPath }),
+  setProxyLoading: (loading) => set({ proxyLoading: loading }),
+
   setKmlData: (kmlPath, origin, lots) =>
     set((s) => ({
       selectedLotId: lots[0]?.id ?? null,
@@ -171,7 +183,11 @@ export const useProjectStore = create<AppState>((set) => ({
       },
     })),
 
-  setCurrentFrame: (frame) => set({ currentFrame: Math.max(0, Math.round(frame)) }),
+  setCurrentFrame: (frame, isUserSeek = true) =>
+    set((s) => ({
+      currentFrame: Math.max(0, Math.round(frame)),
+      seekNonce: isUserSeek ? s.seekNonce + 1 : s.seekNonce,
+    })),
   setIsPlaying: (playing) => set({ isPlaying: playing }),
   setTrimRange: (start, end) =>
     set({ trimStartFrame: Math.max(0, Math.round(start)), trimEndFrame: Math.max(1, Math.round(end)) }),
@@ -250,6 +266,35 @@ export const useProjectStore = create<AppState>((set) => ({
           cameraTrack: {
             ...s.project.cameraTrack,
             landmarks: [...s.project.cameraTrack.landmarks, lm],
+          },
+        },
+      };
+    }),
+  updateLandmark: (id, patch) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            landmarks: s.project.cameraTrack.landmarks.map((l) =>
+              l.id === id ? { ...l, ...patch } : l
+            ),
+          },
+        },
+      };
+    }),
+  setLandmarks: (lms) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      return {
+        pendingLandmark: null,
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            landmarks: lms,
           },
         },
       };

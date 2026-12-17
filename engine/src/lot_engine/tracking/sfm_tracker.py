@@ -26,7 +26,11 @@ from ..geo.align_solver import (
 )
 from ..geo.enu_projection import EnuOrigin, wgs84_batch_to_enu
 from ..media.ffprobe import VideoMetadata, find_ffmpeg_binary, probe_video
-from ..media.srt_parser import TelemetrySample, load_video_telemetry
+from ..media.srt_parser import (
+    TelemetrySample,
+    load_video_telemetry,
+    yaw_pitch_roll_to_enu_r_w2c,
+)
 from .frame_refiner import interpolate_keyframes_smooth
 
 
@@ -123,20 +127,23 @@ def _try_auto_align_with_telemetry(
     telemetry: List[TelemetrySample],
     origin_hint: Optional[EnuOrigin] = None,
 ) -> Tuple[Optional[Sim3Transform], Optional[EnuOrigin], Optional[float]]:
-    """Align SfM camera trajectory to DJI GPS ENU trajectory via Umeyama Sim(3)."""
+    """Align SfM camera trajectory to real-world ENU using BOTH DJI GPS positions AND
+    DJI camera/gimbal orientations.
+
+    Using orientation eliminates the 1-DOF roll ambiguity around straight-line drone paths
+    so the KML lot automatically appears on the hillside with zero landmark clicks!
+    """
     if not telemetry or len(sfm_frames) < 4:
         return None, None, None
 
     telem_by_frame: Dict[int, TelemetrySample] = {s.frame_index: s for s in telemetry}
     max_telem_frame = max(telem_by_frame.keys())
 
-    # Match SfM frames to nearest telemetry sample (within 2 frames)
-    matched_sfm_centers = []
-    matched_lat_lon_alt = []
+    matched_sfm: List[FrameExtrinsics] = []
+    matched_samples: List[TelemetrySample] = []
     for f in sfm_frames:
         sample = telem_by_frame.get(f.frame_index)
         if sample is None:
-            # Nearest within +/- 2 frames
             for delta in (1, -1, 2, -2):
                 cand = telem_by_frame.get(f.frame_index + delta)
                 if cand is not None:
@@ -145,37 +152,75 @@ def _try_auto_align_with_telemetry(
         if sample is None and f.frame_index <= max_telem_frame:
             continue
         if sample is not None:
-            matched_sfm_centers.append(f.camera_center)
-            matched_lat_lon_alt.append((sample.lat, sample.lon, sample.abs_alt_m))
+            matched_sfm.append(f)
+            matched_samples.append(sample)
 
-    if len(matched_sfm_centers) < 6:
+    if len(matched_sfm) < 6:
         return None, None, None
 
+    lat_lon_alt = [(s.lat, s.lon, s.abs_alt_m) for s in matched_samples]
     origin = origin_hint or EnuOrigin(
-        lat_deg=float(np.mean([p[0] for p in matched_lat_lon_alt])),
-        lon_deg=float(np.mean([p[1] for p in matched_lat_lon_alt])),
-        alt_m=float(np.mean([p[2] for p in matched_lat_lon_alt])),
+        lat_deg=float(np.mean([p[0] for p in lat_lon_alt])),
+        lon_deg=float(np.mean([p[1] for p in lat_lon_alt])),
+        alt_m=float(np.mean([p[2] for p in lat_lon_alt])),
     )
-    gps_enu = wgs84_batch_to_enu(matched_lat_lon_alt, origin)
-    sfm_arr = np.asarray(matched_sfm_centers, dtype=np.float64)
+    gps_enu = wgs84_batch_to_enu(lat_lon_alt, origin)
+    sfm_centers = np.asarray([f.camera_center for f in matched_sfm], dtype=np.float64)
 
-    # Ensure drone actually translated enough (> 5 meters) for stable Sim(3) scale
-    gps_span = float(np.linalg.norm(gps_enu.max(axis=0) - gps_enu.min(axis=0)))
-    if gps_span < 5.0:
-        return None, origin, None
-
-    # Deduplicate static GPS samples (DJI GPS often updates at 10Hz while video is 60Hz)
+    # Deduplicate static GPS samples (10Hz GPS vs 60Hz video)
     keep_idx = [0]
     for i in range(1, len(gps_enu)):
-        if np.linalg.norm(gps_enu[i] - gps_enu[keep_idx[-1]]) > 0.2:
+        if np.linalg.norm(gps_enu[i] - gps_enu[keep_idx[-1]]) > 0.25:
             keep_idx.append(i)
-    if len(keep_idx) < 4:
+
+    path_len_m = (
+        float(np.sum(np.linalg.norm(np.diff(gps_enu[keep_idx], axis=0), axis=1)))
+        if len(keep_idx) >= 2
+        else 0.0
+    )
+
+    # Check if we have DJI true-North yaw + gimbal pitch/roll for unambiguous 3D rotation!
+    rot_accum = np.zeros((3, 3), dtype=np.float64)
+    rot_count = 0
+    for f, s in zip(matched_sfm, matched_samples):
+        if s.yaw_deg is not None:
+            R_enu_telem = yaw_pitch_roll_to_enu_r_w2c(
+                s.yaw_deg, s.pitch_deg or 0.0, s.roll_deg or 0.0
+            )
+            # R_enu = R_sfm @ R_w^T  =>  R_w = R_enu^T @ R_sfm
+            rot_accum += R_enu_telem.T @ f.R_w2c
+            rot_count += 1
+
+    if rot_count >= 4 and len(keep_idx) >= 2:
+        # Project average rotation onto SO(3) via SVD polar decomposition
+        U, _, Vt = np.linalg.svd(rot_accum)
+        S = np.eye(3)
+        if np.linalg.det(U @ Vt) < 0:
+            S[2, 2] = -1.0
+        R_w = U @ S @ Vt
+
+        # Solve optimal positive scale & translation with R_w fixed (zero roll ambiguity!)
+        src = sfm_centers[keep_idx]
+        dst = gps_enu[keep_idx]
+        mu_s = src.mean(axis=0)
+        mu_d = dst.mean(axis=0)
+        src_rot = (src - mu_s) @ R_w.T
+        dst_c = dst - mu_d
+        denom = float(np.sum(src_rot * src_rot))
+        if denom > 1e-9:
+            scale = float(np.sum(src_rot * dst_c) / denom)
+            if scale <= 1e-4:
+                # Fallback to norm ratio if GPS noise flipped dot product
+                scale = float(np.sqrt(np.sum(dst_c * dst_c) / denom))
+            t_w = mu_d - scale * (R_w @ mu_s)
+            return Sim3Transform(scale=max(scale, 1e-4), R=R_w, t=t_w), origin, path_len_m
+
+    # Fallback when no yaw/pitch is present (e.g., position-only SRT)
+    gps_span = float(np.linalg.norm(gps_enu.max(axis=0) - gps_enu.min(axis=0)))
+    if gps_span < 5.0 or len(keep_idx) < 4:
         return None, origin, None
 
-    sim3 = umeyama_sim3(sfm_arr[keep_idx], gps_enu[keep_idx])
-    # Compute total drone travel path length in meters
-    diffs = np.diff(gps_enu[keep_idx], axis=0)
-    path_len_m = float(np.sum(np.linalg.norm(diffs, axis=1)))
+    sim3 = umeyama_sim3(sfm_centers[keep_idx], gps_enu[keep_idx])
     return sim3, origin, path_len_m
 
 

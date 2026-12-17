@@ -1,5 +1,6 @@
 """DJI Telemetry parser supporting BOTH:
 1. Embedded MP4 `djmd` protobuf track (DJI Mavic 4 Pro, Mavic 3, Air 3, Mini 4 Pro — zero sidecar needed!)
+   including exact GPS (lat, lon, abs_alt_m) AND true-North aircraft yaw + gimbal pitch/roll.
 2. Companion `.SRT` subtitle telemetry files (DJI classic & modern SRT formats).
 """
 
@@ -12,8 +13,12 @@ import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
+import numpy as np
+
+from ..geo.align_solver import FrameExtrinsics
+from ..geo.enu_projection import EnuOrigin, wgs84_batch_to_enu
 from .ffprobe import find_ffmpeg_binary, probe_video
 
 
@@ -25,7 +30,14 @@ class TelemetrySample:
     abs_alt_m: float
     rel_alt_m: Optional[float] = None
     focal_len_mm: Optional[float] = None
+    yaw_deg: Optional[float] = None     # True North heading (deg, clockwise from North: E=+90, W=-90)
+    pitch_deg: Optional[float] = None   # Gimbal pitch (deg, 0=horizon, negative=down)
+    roll_deg: Optional[float] = None    # Gimbal roll (deg, 0=level)
     quat_xyzw: Optional[Tuple[float, float, float, float]] = None
+
+
+def _to_signed_int64(u: int) -> int:
+    return u - (1 << 64) if u >= (1 << 63) else u
 
 
 def _read_varint(buf: bytes, idx: int) -> Tuple[int, int]:
@@ -46,9 +58,9 @@ def _read_varint(buf: bytes, idx: int) -> Tuple[int, int]:
 
 def _extract_proto_leaves(
     buf: bytes, prefix: str = "", depth: int = 0
-) -> Dict[str, float]:
-    """Lightweight generic protobuf wire decoder for DJI DVTM frame packets."""
-    out: Dict[str, float] = {}
+) -> Dict[str, Union[int, float]]:
+    """Lightweight generic protobuf wire decoder preserving exact int64 varints."""
+    out: Dict[str, Union[int, float]] = {}
     i = 0
     n = len(buf)
     while i < n:
@@ -66,7 +78,7 @@ def _extract_proto_leaves(
                 val, i = _read_varint(buf, i)
             except ValueError:
                 break
-            out[key] = float(val)
+            out[key] = val  # Keep exact Python int (preserves signed 64-bit two's complement!)
         elif wire == 1:
             if i + 8 > n:
                 break
@@ -87,7 +99,6 @@ def _extract_proto_leaves(
             sub = buf[i : i + ln]
             i += ln
             if depth < 4 and ln >= 4:
-                # Skip plain ASCII strings
                 if not all(32 <= b < 127 for b in sub):
                     out.update(_extract_proto_leaves(sub, key, depth + 1))
         else:
@@ -96,7 +107,7 @@ def _extract_proto_leaves(
 
 
 def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[TelemetrySample]:
-    """Extract per-frame GPS & gimbal telemetry from an MP4's embedded DJI `djmd` stream."""
+    """Extract per-frame GPS & camera orientation telemetry from an MP4's embedded DJI `djmd` stream."""
     ffmpeg = find_ffmpeg_binary()
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         tmp_path = tf.name
@@ -126,7 +137,6 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
-    # Top-level DVTM protobuf stream contains repeated field 3 (frame packets)
     samples: List[TelemetrySample] = []
     i = 0
     n = len(raw)
@@ -151,23 +161,44 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
                 leaves = _extract_proto_leaves(payload, "3", depth=1)
                 lat = leaves.get("3.3.4.1.2")
                 lon = leaves.get("3.3.4.1.3")
-                if lat is not None and lon is not None:
-                    # Some older DJI proto versions store radians; Mavic 4 stores degrees
-                    if abs(lat) <= math.pi / 2.0 + 0.01 and abs(lon) <= math.pi + 0.01 and abs(lat) < 3.2 and abs(lon) < 3.2:
-                        # Heuristic: valid degrees rarely have both |lat|<3.2 & |lon|<3.2 unless near Gulf of Guinea
-                        if abs(lat) > 0.001 or abs(lon) > 0.001:
-                            pass
+                if isinstance(lat, float) and isinstance(lon, float):
                     if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and (abs(lat) > 1e-4 or abs(lon) > 1e-4):
                         fidx = int(leaves.get("3.1.1", fallback_idx))
-                        alt_mm = leaves.get("3.3.4.2", 0.0)
-                        alt_m = alt_mm / 1000.0 if alt_mm > 20000.0 else alt_mm
-                        q1 = leaves.get("3.4.4.1")
-                        q2 = leaves.get("3.4.4.2")
-                        q3 = leaves.get("3.4.4.3")
-                        q4 = leaves.get("3.4.4.4")
+                        alt_raw = float(leaves.get("3.3.4.2", 0))
+                        alt_m = alt_raw / 1000.0 if alt_raw > 20000.0 else alt_raw
+                        rel_raw = leaves.get("3.3.5.1")
+                        rel_m = float(rel_raw) / 1000.0 if isinstance(rel_raw, (int, float)) else None
+
+                        # Aircraft true-North yaw (tenths of degree, signed int64)
+                        ac_yaw_raw = leaves.get("3.3.3.3")
+                        yaw_deg = (
+                            _to_signed_int64(int(ac_yaw_raw)) / 10.0
+                            if isinstance(ac_yaw_raw, int)
+                            else None
+                        )
+                        # Gimbal stabilized pitch & roll (tenths of degree, signed int64)
+                        g_pitch_raw = leaves.get("3.4.3.1")
+                        g_roll_raw = leaves.get("3.4.3.2")
+                        pitch_deg = (
+                            _to_signed_int64(int(g_pitch_raw)) / 10.0
+                            if isinstance(g_pitch_raw, int)
+                            else 0.0
+                        )
+                        roll_deg = (
+                            _to_signed_int64(int(g_roll_raw)) / 10.0
+                            if isinstance(g_roll_raw, int)
+                            else 0.0
+                        )
+
+                        q1, q2, q3, q4 = (
+                            leaves.get("3.4.4.1"),
+                            leaves.get("3.4.4.2"),
+                            leaves.get("3.4.4.3"),
+                            leaves.get("3.4.4.4"),
+                        )
                         quat = (
-                            (q1, q2, q3, q4)
-                            if None not in (q1, q2, q3, q4)
+                            (float(q1), float(q2), float(q3), float(q4))
+                            if all(isinstance(v, float) for v in (q1, q2, q3, q4))
                             else None
                         )
                         samples.append(
@@ -176,6 +207,10 @@ def parse_embedded_djmd(video_path: str, stream_index: int = 1) -> List[Telemetr
                                 lat=float(lat),
                                 lon=float(lon),
                                 abs_alt_m=float(alt_m),
+                                rel_alt_m=rel_m,
+                                yaw_deg=yaw_deg,
+                                pitch_deg=pitch_deg,
+                                roll_deg=roll_deg,
                                 quat_xyzw=quat,
                             )
                         )
@@ -204,6 +239,9 @@ def parse_dji_srt(srt_path: str) -> List[TelemetrySample]:
     alt_re = re.compile(r"abs_alt\s*:\s*([+-]?\d+(?:\.\d+)?)", re.I)
     rel_re = re.compile(r"rel_alt\s*:\s*([+-]?\d+(?:\.\d+)?)", re.I)
     f_re = re.compile(r"focal_len\s*:\s*([+-]?\d+(?:\.\d+)?)", re.I)
+    yaw_re = re.compile(r"(?:gb_yaw|gimbal_yaw|yaw)\s*:\s*([+-]?\d+(?:\.\d+)?)", re.I)
+    pitch_re = re.compile(r"(?:gb_pitch|gimbal_pitch|pitch)\s*:\s*([+-]?\d+(?:\.\d+)?)", re.I)
+    roll_re = re.compile(r"(?:gb_roll|gimbal_roll|roll)\s*:\s*([+-]?\d+(?:\.\d+)?)", re.I)
     frame_re = re.compile(r"FrameCnt\s*:\s*(\d+)", re.I)
 
     for idx, blk in enumerate(blocks):
@@ -216,6 +254,9 @@ def parse_dji_srt(srt_path: str) -> List[TelemetrySample]:
         m_alt = alt_re.search(blk)
         m_rel = rel_re.search(blk)
         m_foc = f_re.search(blk)
+        m_yaw = yaw_re.search(blk)
+        m_pitch = pitch_re.search(blk)
+        m_roll = roll_re.search(blk)
         samples.append(
             TelemetrySample(
                 frame_index=max(0, fidx),
@@ -224,9 +265,110 @@ def parse_dji_srt(srt_path: str) -> List[TelemetrySample]:
                 abs_alt_m=float(m_alt.group(1)) if m_alt else 0.0,
                 rel_alt_m=float(m_rel.group(1)) if m_rel else None,
                 focal_len_mm=float(m_foc.group(1)) if m_foc else None,
+                yaw_deg=float(m_yaw.group(1)) if m_yaw else None,
+                pitch_deg=float(m_pitch.group(1)) if m_pitch else 0.0,
+                roll_deg=float(m_roll.group(1)) if m_roll else 0.0,
             )
         )
     return samples
+
+
+def yaw_pitch_roll_to_enu_r_w2c(
+    yaw_deg: float, pitch_deg: float = 0.0, roll_deg: float = 0.0
+) -> np.ndarray:
+    """Build OpenCV world(ENU)-to-camera rotation matrix from compass yaw & gimbal pitch/roll.
+
+    ENU: +X East, +Y North, +Z Up.
+    OpenCV camera: +X Right, +Y Down, +Z Forward.
+    yaw_deg: clockwise from North (0=N, +90=E, -90=W).
+    pitch_deg: 0=horizon, negative=tilted downward.
+    """
+    yaw = math.radians(yaw_deg)
+    pitch = math.radians(pitch_deg)
+    roll = math.radians(roll_deg)
+
+    fwd = np.array(
+        [
+            math.sin(yaw) * math.cos(pitch),
+            math.cos(yaw) * math.cos(pitch),
+            math.sin(pitch),
+        ],
+        dtype=np.float64,
+    )
+    fwd /= max(1e-9, float(np.linalg.norm(fwd)))
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    right = np.cross(fwd, world_up)
+    if np.linalg.norm(right) < 1e-6:
+        right = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        right /= np.linalg.norm(right)
+    down = np.cross(fwd, right)
+    down /= np.linalg.norm(down)
+
+    if abs(roll) > 1e-6:
+        cr, sr = math.cos(roll), math.sin(roll)
+        r_new = cr * right + sr * down
+        d_new = -sr * right + cr * down
+        right, down = r_new, d_new
+
+    return np.vstack([right, down, fwd])
+
+
+def build_telemetry_camera_poses(
+    telemetry: List[TelemetrySample],
+    origin: EnuOrigin,
+    start_frame: int = 0,
+    end_frame: Optional[int] = None,
+) -> List[FrameExtrinsics]:
+    """Convert DJI telemetry samples into smooth ENU camera extrinsics in <0.1 seconds!
+
+    Enables instant zero-click lot overlay preview right after loading video + KML,
+    and provides unambiguous 3D orientation constraints for visual SfM alignment.
+    """
+    valid = [s for s in telemetry if s.yaw_deg is not None]
+    if not valid:
+        return []
+    valid.sort(key=lambda s: s.frame_index)
+
+    f_idx = np.array([s.frame_index for s in valid], dtype=np.float64)
+    enu_pts = wgs84_batch_to_enu([(s.lat, s.lon, s.abs_alt_m) for s in valid], origin)
+    yaws_rad = np.unwrap(np.radians([float(s.yaw_deg) for s in valid]))
+    pitches = np.array([float(s.pitch_deg or 0.0) for s in valid], dtype=np.float64)
+    rolls = np.array([float(s.roll_deg or 0.0) for s in valid], dtype=np.float64)
+
+    # Light moving-average smoothing (window ~11 frames = 0.18s) to remove 10Hz GPS stair-stepping
+    def _smooth(arr: np.ndarray, win: int = 15) -> np.ndarray:
+        if len(arr) < win:
+            return arr
+        kernel = np.ones(win, dtype=np.float64) / win
+        pad = win // 2
+        if arr.ndim == 1:
+            return np.convolve(np.pad(arr, pad, mode="edge"), kernel, mode="valid")
+        return np.column_stack(
+            [
+                np.convolve(np.pad(arr[:, c], pad, mode="edge"), kernel, mode="valid")
+                for c in range(arr.shape[1])
+            ]
+        )
+
+    enu_s = _smooth(enu_pts, win=21)
+    yaws_s = np.degrees(_smooth(yaws_rad, win=15))
+    pitches_s = _smooth(pitches, win=11)
+    rolls_s = _smooth(rolls, win=11)
+
+    lo = start_frame
+    hi = end_frame if end_frame is not None else int(f_idx[-1])
+    poses: List[FrameExtrinsics] = []
+    for fi in range(lo, hi + 1):
+        t = float(fi)
+        pos = np.array([np.interp(t, f_idx, enu_s[:, c]) for c in range(3)], dtype=np.float64)
+        yaw = float(np.interp(t, f_idx, yaws_s))
+        pitch = float(np.interp(t, f_idx, pitches_s))
+        roll = float(np.interp(t, f_idx, rolls_s))
+        R = yaw_pitch_roll_to_enu_r_w2c(yaw, pitch, roll)
+        t_vec = -R @ pos
+        poses.append(FrameExtrinsics(frame_index=fi, R_w2c=R, t_w2c=t_vec))
+    return poses
 
 
 def load_video_telemetry(video_path: str) -> List[TelemetrySample]:

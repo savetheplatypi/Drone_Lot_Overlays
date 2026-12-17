@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crosshair, Eye, EyeOff, Film, Sparkles } from 'lucide-react';
+import { Crosshair, Eye, EyeOff, Film, Loader2, Sparkles } from 'lucide-react';
 import type { CameraFramePose } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import { GeospatialScene } from '../three/GeospatialScene';
+import { getFrameExtractUrl, getStreamMediaUrl } from '../services/sidecarClient';
 
 function findPoseForFrame(frames: CameraFramePose[], frameIndex: number): CameraFramePose | null {
   if (!frames.length) return null;
@@ -27,36 +28,68 @@ export const VideoViewport: React.FC = () => {
   const {
     project,
     proxyVideoPath,
+    proxyLoading,
     currentFrame,
+    seekNonce,
     isPlaying,
-    trimStartFrame,
-    trimEndFrame,
     pendingLandmark,
-    setCurrentFrame,
     setIsPlaying,
     addLandmark,
+    updateLandmark,
     setPendingLandmark,
   } = useProjectStore();
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const webglCanvasRef = useRef<HTMLCanvasElement>(null);
   const calloutCanvasRef = useRef<HTMLCanvasElement>(null);
   const sceneRef = useRef<GeospatialScene | null>(null);
+  const showOverlayRef = useRef(true);
 
   const [showOverlay, setShowOverlay] = useState(true);
   const [checkerboardAlpha, setCheckerboardAlpha] = useState(false);
   const [viewportBox, setViewportBox] = useState({ width: 960, height: 540 });
+  const [streamUrl, setStreamUrl] = useState<string | null>(null);
+  const [posterUrl, setPosterUrl] = useState<string | null>(null);
+  const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
 
   const videoMeta = project.sourceVideo;
   const track = project.cameraTrack;
 
-  const videoSrcUrl =
-    proxyVideoPath && window.lotDesktop
-      ? window.lotDesktop.toMediaUrl(proxyVideoPath)
-      : videoMeta?.path && window.lotDesktop
-        ? window.lotDesktop.toMediaUrl(videoMeta.path)
-        : null;
+  useEffect(() => {
+    showOverlayRef.current = showOverlay;
+  }, [showOverlay]);
+
+  // Immediately fetch crisp Frame 0 poster via FFmpeg so user never stares at a black screen
+  useEffect(() => {
+    if (!videoMeta?.path) {
+      setPosterUrl(null);
+      return;
+    }
+    let cancelled = false;
+    getFrameExtractUrl(videoMeta.path, 0, 1280).then((u) => {
+      if (!cancelled) setPosterUrl(u);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [videoMeta?.path]);
+
+  // Stream ONLY the seek-friendly zero-B-frame proxy via proper HTTP 206 byte-range endpoint
+  useEffect(() => {
+    if (!proxyVideoPath) {
+      setStreamUrl(null);
+      return;
+    }
+    let cancelled = false;
+    getStreamMediaUrl(proxyVideoPath).then((u) => {
+      if (!cancelled) setStreamUrl(u);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [proxyVideoPath]);
 
   // Compute fitted 16:9 (or source aspect) box inside container
   useEffect(() => {
@@ -113,59 +146,66 @@ export const VideoViewport: React.FC = () => {
     sceneRef.current.syncContent(project.lots, project.labels);
   }, [project.lots, project.labels, viewportBox]);
 
-  // Playback loop synchronized to video time
+  // Control play / pause cleanly
   useEffect(() => {
     const vid = videoRef.current;
-    if (!vid || !videoMeta) return;
-
+    if (!vid || !streamUrl) return;
     if (isPlaying) {
       vid.play().catch(() => setIsPlaying(false));
     } else {
       vid.pause();
     }
-  }, [isPlaying, videoMeta, setIsPlaying]);
+  }, [isPlaying, streamUrl, setIsPlaying]);
 
-  // Seek video when scrubbing while paused
+  // Seek video ONLY on explicit user scrubs/frame steps (seekNonce) — never fights playback!
   useEffect(() => {
     const vid = videoRef.current;
-    if (!vid || !videoMeta || isPlaying) return;
+    if (!vid || !videoMeta || !streamUrl) return;
     const targetSec = currentFrame / videoMeta.fps;
-    if (Math.abs(vid.currentTime - targetSec) > 0.012) {
+    if (vid.readyState >= 1 && Math.abs(vid.currentTime - targetSec) > 0.008) {
       vid.currentTime = targetSec;
     }
-  }, [currentFrame, videoMeta, isPlaying]);
+  }, [seekNonce, streamUrl]);
 
-  // AnimationFrame loop: updates currentFrame during playback + renders Three.js + Callout labels
+  // Single stable requestAnimationFrame loop (never torn down during playback!)
   useEffect(() => {
     let raf = 0;
+    let lastReportedFrame = -1;
+
     const tick = () => {
+      const st = useProjectStore.getState();
       const vid = videoRef.current;
-      let activeFrame = currentFrame;
-      if (isPlaying && vid && videoMeta) {
-        activeFrame = Math.round(vid.currentTime * videoMeta.fps);
-        if (activeFrame >= trimEndFrame) {
-          activeFrame = trimStartFrame;
-          vid.currentTime = trimStartFrame / videoMeta.fps;
+      const vMeta = st.project.sourceVideo;
+      const trk = st.project.cameraTrack;
+
+      let activeFrame = st.currentFrame;
+      if (st.isPlaying && vid && vMeta && !vid.paused && vid.readyState >= 2) {
+        activeFrame = Math.round(vid.currentTime * vMeta.fps);
+        if (activeFrame >= st.trimEndFrame) {
+          activeFrame = st.trimStartFrame;
+          vid.currentTime = st.trimStartFrame / vMeta.fps;
         }
-        setCurrentFrame(activeFrame);
+        if (activeFrame !== lastReportedFrame) {
+          lastReportedFrame = activeFrame;
+          // Pass isUserSeek=false so we never trigger a feedback seek on <video>
+          st.setCurrentFrame(activeFrame, false);
+        }
       }
 
       const gs = sceneRef.current;
       const calloutCtx = calloutCanvasRef.current?.getContext('2d') ?? null;
       if (gs) {
-        if (showOverlay && track && track.frames.length > 0) {
-          gs.applyIntrinsics(track.intrinsics);
-          gs.applyManualNudge(track.manualNudge);
-          const pose = findPoseForFrame(track.frames, activeFrame);
+        if (showOverlayRef.current && trk && trk.frames.length > 0) {
+          gs.applyIntrinsics(trk.intrinsics);
+          gs.applyManualNudge(trk.manualNudge);
+          const pose = findPoseForFrame(trk.frames, activeFrame);
           if (pose) {
             gs.applyCameraPose(pose);
-            gs.renderFrame(activeFrame, project.lots, project.labels, calloutCtx);
+            gs.renderFrame(activeFrame, st.project.lots, st.project.labels, calloutCtx);
           }
         } else {
-          // Clear overlay canvases when hidden or untracked
           const glCanvas = gs.getDomElement();
-          const ctx2 = calloutCtx;
-          ctx2?.clearRect(0, 0, glCanvas.width, glCanvas.height);
+          calloutCtx?.clearRect(0, 0, glCanvas.width, glCanvas.height);
           gs.renderFrame(-99999, [], [], null);
         }
       }
@@ -175,24 +215,13 @@ export const VideoViewport: React.FC = () => {
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [
-    currentFrame,
-    isPlaying,
-    videoMeta,
-    trimStartFrame,
-    trimEndFrame,
-    showOverlay,
-    track,
-    project.lots,
-    project.labels,
-    setCurrentFrame,
-  ]);
+  }, []);
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!pendingLandmark || !videoMeta || !track) return;
+    if (draggingPinId || !pendingLandmark || !videoMeta || !track) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const normX = (e.clientX - rect.left) / rect.width;
-    const normY = (e.clientY - rect.top) / rect.height;
+    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     const pixelX = normX * videoMeta.width;
     const pixelY = normY * videoMeta.height;
 
@@ -208,8 +237,36 @@ export const VideoViewport: React.FC = () => {
     });
   };
 
+  // Pointer drag handlers for moving placed landmark pins pixel-by-pixel on the drone video
+  const handlePinPointerDown = (e: React.PointerEvent, pinId: string) => {
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setDraggingPinId(pinId);
+  };
+
+  const handlePinPointerMove = (e: React.PointerEvent, pinId: string) => {
+    if (draggingPinId !== pinId || !stageRef.current || !videoMeta) return;
+    e.stopPropagation();
+    const rect = stageRef.current.getBoundingClientRect();
+    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    updateLandmark(pinId, {
+      pixelX: normX * videoMeta.width,
+      pixelY: normY * videoMeta.height,
+      frameIndex: currentFrame,
+    });
+  };
+
+  const handlePinPointerUp = (e: React.PointerEvent, pinId: string) => {
+    if (draggingPinId !== pinId) return;
+    e.stopPropagation();
+    setDraggingPinId(null);
+  };
+
   const frameLandmarks =
-    track?.landmarks.filter((lm) => Math.abs(lm.frameIndex - currentFrame) <= 2) ?? [];
+    track?.landmarks
+      .map((lm, idx) => ({ lm, globalIndex: idx }))
+      .filter(({ lm }) => Math.abs(lm.frameIndex - currentFrame) <= 3) ?? [];
 
   return (
     <div className="relative flex flex-col flex-1 bg-[#0a0c10] overflow-hidden">
@@ -235,7 +292,9 @@ export const VideoViewport: React.FC = () => {
               }`}
             >
               {track.status === 'geo_aligned'
-                ? `3D Geo-Locked${track.reprojectionErrorPx != null ? ` (${track.reprojectionErrorPx.toFixed(2)}px)` : ''}`
+                ? track.sfmFrames && track.sfmFrames.length > 0
+                  ? `3D Visual + Geo-Locked${track.reprojectionErrorPx != null ? ` (${track.reprojectionErrorPx.toFixed(2)}px)` : ''}`
+                  : 'Instant DJI Telemetry Preview'
                 : '3D Tracked — Pick Landmarks to Align'}
             </span>
           )}
@@ -293,12 +352,13 @@ export const VideoViewport: React.FC = () => {
             </h2>
             <p className="text-xs text-slate-400 leading-relaxed">
               Import a raw drone clip (.mp4 / .mov) and a lot boundary file (.kmz / .kml) from the
-              top toolbar. Embedded DJI telemetry is detected automatically, and 3D camera tracking
-              runs locally on your machine.
+              top toolbar. Embedded DJI telemetry automatically previews the 3D lot overlay in under
+              a second!
             </p>
           </div>
         ) : (
           <div
+            ref={stageRef}
             onClick={handleViewportClick}
             style={{
               width: viewportBox.width,
@@ -313,11 +373,22 @@ export const VideoViewport: React.FC = () => {
               pendingLandmark ? 'cursor-crosshair ring-2 ring-amber-400' : ''
             }`}
           >
-            {/* Background Drone Video */}
-            {videoSrcUrl && (
+            {/* Instant Frame 0 Poster (shows immediately while proxy encodes so never black!) */}
+            {posterUrl && !streamUrl && !checkerboardAlpha && (
+              <img
+                src={posterUrl}
+                alt="Drone clip preview"
+                className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+              />
+            )}
+
+            {/* Background Drone Video via HTTP 206 Range-Streamed Seek-Friendly Proxy */}
+            {streamUrl && (
               <video
                 ref={videoRef}
-                src={videoSrcUrl}
+                key={streamUrl}
+                src={streamUrl}
+                poster={posterUrl ?? undefined}
                 muted
                 playsInline
                 preload="auto"
@@ -325,6 +396,14 @@ export const VideoViewport: React.FC = () => {
                   checkerboardAlpha ? 'opacity-0' : 'opacity-100'
                 }`}
               />
+            )}
+
+            {/* Proxy Encoding Status Pill */}
+            {proxyLoading && (
+              <div className="absolute top-3 left-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/75 border border-slate-700 text-xs text-slate-200 backdrop-blur">
+                <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
+                Optimizing smooth 60fps preview proxy...
+              </div>
             )}
 
             {/* Three.js 3D Polygon + Ground-Plane Text Canvas */}
@@ -343,18 +422,31 @@ export const VideoViewport: React.FC = () => {
               className="absolute inset-0 w-full h-full pointer-events-none"
             />
 
-            {/* Landmark Pins Overlay */}
-            {frameLandmarks.map((lm, idx) => {
+            {/* Draggable Landmark Pins Overlay */}
+            {frameLandmarks.map(({ lm, globalIndex }) => {
               const leftPct = (lm.pixelX / videoMeta.width) * 100;
               const topPct = (lm.pixelY / videoMeta.height) * 100;
+              const isDragging = draggingPinId === lm.id;
               return (
                 <div
                   key={lm.id}
+                  onPointerDown={(e) => handlePinPointerDown(e, lm.id)}
+                  onPointerMove={(e) => handlePinPointerMove(e, lm.id)}
+                  onPointerUp={(e) => handlePinPointerUp(e, lm.id)}
                   style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none flex items-center gap-1"
+                  title={`Drag Pin #${globalIndex + 1} to fine-tune (${Math.round(lm.pixelX)}, ${Math.round(lm.pixelY)})`}
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 cursor-grab active:cursor-grabbing select-none ${
+                    isDragging ? 'scale-125' : 'hover:scale-110'
+                  } transition-transform`}
                 >
-                  <div className="w-4 h-4 rounded-full border-2 border-amber-300 bg-amber-500/80 shadow flex items-center justify-center text-[9px] font-bold text-black">
-                    {idx + 1}
+                  <div
+                    className={`w-6 h-6 rounded-full border-2 shadow-lg flex items-center justify-center text-[10px] font-bold ${
+                      isDragging
+                        ? 'border-white bg-red-500 text-white ring-4 ring-red-500/40'
+                        : 'border-white bg-amber-400 text-black'
+                    }`}
+                  >
+                    {globalIndex + 1}
                   </div>
                 </div>
               );

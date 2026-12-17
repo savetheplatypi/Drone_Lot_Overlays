@@ -134,6 +134,55 @@ export async function getFrameExtractUrl(videoPath: string, frameIndex: number, 
   return `${base}/frame/extract?videoPath=${encodeURIComponent(videoPath)}&frameIndex=${frameIndex}&width=${width}`;
 }
 
+export async function getStreamMediaUrl(localPath: string): Promise<string> {
+  const base = await getBaseUrl();
+  return `${base}/media/stream?path=${encodeURIComponent(localPath)}`;
+}
+
+export interface TelemetryPreviewResponse {
+  available: boolean;
+  reason?: string;
+  status?: 'geo_aligned';
+  originWgs84?: Wgs84Origin;
+  intrinsics?: CameraIntrinsics;
+  frames?: CameraFramePose[];
+}
+
+export async function fetchTelemetryPreview(
+  videoPath: string,
+  originWgs84?: Wgs84Origin | null
+): Promise<TelemetryPreviewResponse> {
+  return postJson<TelemetryPreviewResponse>('/track/telemetry-preview', {
+    videoPath,
+    originWgs84: originWgs84 ?? undefined,
+  });
+}
+
+export async function autoMatchLandmarks(params: {
+  videoPath: string;
+  frameIndex: number;
+  originWgs84: Wgs84Origin;
+  intrinsics: CameraIntrinsics;
+  framePose: CameraFramePose;
+  lotVerticesWgs84: Array<[number, number]>;
+  satelliteProvider?: string;
+  demProvider?: string;
+  mapboxToken?: string;
+}): Promise<{
+  landmarks: Array<LandmarkCorrespondence & { source?: string; confidence?: number }>;
+}> {
+  return postJson('/align/auto-match', params);
+}
+
+export async function sampleDemAltitude(
+  lat: number,
+  lon: number,
+  demProvider = 'usgs_3dep_and_terrarium',
+  mapboxToken?: string
+): Promise<{ altMeters: number }> {
+  return postJson('/dem/sample', { lat, lon, demProvider, mapboxToken });
+}
+
 export async function startAlphaExport(params: {
   codec: ExportCodecPreset;
   outputPath: string;
