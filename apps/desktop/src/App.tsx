@@ -6,6 +6,8 @@ import {
   FolderOpen,
   Layers,
   MapPin,
+  PanelRightClose,
+  PanelRightOpen,
   Redo2,
   Save,
   Settings,
@@ -60,6 +62,25 @@ export const App: React.FC = () => {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(370);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const handleStartSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    const onMove = (ev: PointerEvent) => {
+      const dx = startX - ev.clientX;
+      const maxW = Math.min(820, Math.floor(window.innerWidth * 0.58));
+      setSidebarWidth(Math.max(290, Math.min(maxW, startW + dx)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   // Poll engine health on startup & load installed system fonts
   useEffect(() => {
@@ -508,6 +529,17 @@ export const App: React.FC = () => {
           >
             <Settings className="w-4 h-4" />
           </button>
+          <button
+            onClick={() => setSidebarOpen((v) => !v)}
+            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
+            title={sidebarOpen ? 'Hide Right Panel' : 'Show Right Panel'}
+          >
+            {sidebarOpen ? (
+              <PanelRightClose className="w-4 h-4" />
+            ) : (
+              <PanelRightOpen className="w-4 h-4" />
+            )}
+          </button>
         </div>
       </header>
 
@@ -530,46 +562,62 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Split Workspace: Left Viewport + Right Inspector */}
+      {/* Main Split Workspace: Left Viewport + Resizable Right Inspector */}
       <div className="flex-1 flex min-h-0">
         <div className="flex-1 flex flex-col min-w-0">
           <VideoViewport />
           <TimelineBar />
         </div>
 
-        {/* Right Inspector Sidebar */}
-        <aside className="w-[360px] shrink-0 bg-[#14171d] border-l border-border flex flex-col">
-          <div className="grid grid-cols-3 border-b border-border text-xs font-semibold">
-            {[
-              { id: 'align' as const, label: 'Align & Map', icon: MapPin },
-              { id: 'lots' as const, label: 'Lots', icon: Layers },
-              { id: 'labels' as const, label: 'Labels', icon: Type },
-            ].map((tab) => {
-              const Icon = tab.icon;
-              const active = inspectorTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setInspectorTab(tab.id)}
-                  className={`flex items-center justify-center gap-1.5 py-2.5 border-b-2 transition ${
-                    active
-                      ? 'border-red-500 text-white bg-[#1a1f28]'
-                      : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  {tab.label}
-                </button>
-              );
-            })}
+        {/* Draggable Vertical Splitter Handle */}
+        {sidebarOpen && (
+          <div
+            onPointerDown={handleStartSidebarResize}
+            title="Drag left/right to resize Inspector & Satellite Map"
+            className="w-1.5 shrink-0 bg-[#14171d] hover:bg-red-500/70 active:bg-red-500 border-l border-border cursor-col-resize transition-colors flex items-center justify-center group"
+          >
+            <div className="w-0.5 h-10 rounded-full bg-slate-600 group-hover:bg-white/80" />
           </div>
+        )}
 
-          <div className="flex-1 min-h-0">
-            {inspectorTab === 'align' && <SatelliteAlignPane />}
-            {inspectorTab === 'lots' && <LotInspector />}
-            {inspectorTab === 'labels' && <LabelInspector />}
-          </div>
-        </aside>
+        {/* Right Inspector Sidebar */}
+        {sidebarOpen && (
+          <aside
+            style={{ width: sidebarWidth }}
+            className="shrink-0 bg-[#14171d] flex flex-col min-w-0"
+          >
+            <div className="grid grid-cols-3 border-b border-border text-xs font-semibold">
+              {[
+                { id: 'align' as const, label: 'Align & Map', icon: MapPin },
+                { id: 'lots' as const, label: 'Lots', icon: Layers },
+                { id: 'labels' as const, label: 'Labels', icon: Type },
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const active = inspectorTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setInspectorTab(tab.id)}
+                    className={`flex items-center justify-center gap-1.5 py-2.5 border-b-2 transition ${
+                      active
+                        ? 'border-red-500 text-white bg-[#1a1f28]'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex-1 min-h-0">
+              {inspectorTab === 'align' && <SatelliteAlignPane />}
+              {inspectorTab === 'lots' && <LotInspector />}
+              {inspectorTab === 'labels' && <LabelInspector />}
+            </div>
+          </aside>
+        )}
       </div>
 
       <ExportDialog open={exportOpen} onClose={() => setExportOpen(false)} />

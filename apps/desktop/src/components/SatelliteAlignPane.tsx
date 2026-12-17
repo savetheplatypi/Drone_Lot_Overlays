@@ -85,7 +85,24 @@ export const SatelliteAlignPane: React.FC = () => {
   const markersRef = useRef<maplibregl.Marker[]>([]);
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [mapHeight, setMapHeight] = useState(210);
   const [pickMode, setPickMode] = useState(false);
+
+  const handleStartMapResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = mapHeight;
+    const onMove = (ev: PointerEvent) => {
+      const dy = ev.clientY - startY;
+      setMapHeight(Math.max(130, Math.min(540, startH + dy)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
   const [solving, setSolving] = useState(false);
   const [autoMatching, setAutoMatching] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
@@ -125,7 +142,13 @@ export const SatelliteAlignPane: React.FC = () => {
     map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'top-right');
     mapRef.current = map;
 
+    const ro = new ResizeObserver(() => {
+      map.resize();
+    });
+    ro.observe(container);
+
     return () => {
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
     };
@@ -503,7 +526,20 @@ export const SatelliteAlignPane: React.FC = () => {
         )}
       </div>
 
-      <div ref={mapContainerRef} className="w-full h-48 bg-slate-900 border-b border-border" />
+      <div
+        ref={mapContainerRef}
+        style={{ height: mapHeight }}
+        className="w-full shrink-0 bg-slate-900"
+      />
+
+      {/* Draggable Horizontal Splitter Handle for Resizing Satellite Map Height */}
+      <div
+        onPointerDown={handleStartMapResize}
+        title="Drag up/down to resize Satellite Map"
+        className="h-1.5 shrink-0 bg-[#14171d] hover:bg-red-500/70 active:bg-red-500 border-y border-border cursor-row-resize transition-colors flex items-center justify-center group"
+      >
+        <div className="h-0.5 w-10 rounded-full bg-slate-600 group-hover:bg-white/80" />
+      </div>
 
       {/* Clean Main Controls */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4">

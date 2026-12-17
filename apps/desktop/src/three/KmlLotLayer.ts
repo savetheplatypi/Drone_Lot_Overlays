@@ -109,6 +109,8 @@ export class KmlLotLayer {
   private lotMeshes = new Map<
     string,
     {
+      depthMesh: THREE.Mesh | null;
+      depthMat: THREE.MeshBasicMaterial | null;
       fillMesh: THREE.Mesh;
       fillMat: THREE.MeshBasicMaterial;
       borderLine: Line2;
@@ -119,6 +121,7 @@ export class KmlLotLayer {
 
   public dispose(): void {
     for (const entry of this.lotMeshes.values()) {
+      entry.depthMat?.dispose();
       entry.fillMesh.geometry.dispose();
       entry.fillMat.dispose();
       entry.borderLine.geometry.dispose();
@@ -178,6 +181,22 @@ export class KmlLotLayer {
       fillGeom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
       fillGeom.computeVertexNormals();
 
+      // Pass 1 (opaque depth pre-pass): writes the exact nearest visible lot surface into the Z-buffer
+      // so closer lots ALWAYS win over far-side ridge lots (even with different colors) and curved
+      // grazing triangles never double-blend behind closer triangles.
+      let depthMat: THREE.MeshBasicMaterial | null = null;
+      let depthMesh: THREE.Mesh | null = null;
+      if (useTerrainHoldout) {
+        depthMat = new THREE.MeshBasicMaterial({
+          colorWrite: false,
+          depthWrite: true,
+          depthTest: true,
+          side: THREE.DoubleSide,
+        });
+        depthMesh = new THREE.Mesh(fillGeom, depthMat);
+        depthMesh.renderOrder = 8;
+      }
+
       const fillMat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(lot.style.fillColor),
         transparent: true,
@@ -185,6 +204,15 @@ export class KmlLotLayer {
         side: THREE.DoubleSide,
         depthWrite: false,
         depthTest: useTerrainHoldout,
+        depthFunc: THREE.LessEqualDepth,
+        // WebGL stencil deduplication: guarantees every screen pixel is tinted at most once
+        // at exact fillOpacity (eliminates darker red overlap stripes on steep/grazing slopes).
+        stencilWrite: true,
+        stencilRef: 1,
+        stencilFunc: THREE.NotEqualStencilFunc,
+        stencilFail: THREE.KeepStencilOp,
+        stencilZFail: THREE.KeepStencilOp,
+        stencilZPass: THREE.ReplaceStencilOp,
       });
 
       const fillMesh = new THREE.Mesh(fillGeom, fillMat);
@@ -220,11 +248,14 @@ export class KmlLotLayer {
 
       const wrapper = new THREE.Group();
       wrapper.name = lot.id;
+      if (depthMesh) wrapper.add(depthMesh);
       wrapper.add(fillMesh);
       wrapper.add(borderLine);
       this.group.add(wrapper);
 
       this.lotMeshes.set(lot.id, {
+        depthMesh,
+        depthMat,
         fillMesh,
         fillMat,
         borderLine,
@@ -258,6 +289,9 @@ export class KmlLotLayer {
       const visible = lot.visible && factor > 0.001;
       entry.fillMesh.visible = visible;
       entry.borderLine.visible = visible;
+      if (entry.depthMesh) {
+        entry.depthMesh.visible = false;
+      }
 
       if (!visible) continue;
 
@@ -277,6 +311,10 @@ export class KmlLotLayer {
         entry.fillMat.opacity = lot.style.fillOpacity * factor;
         entry.borderMat.opacity = lot.style.strokeOpacity * factor;
         entry.borderLine.geometry.instanceCount = entry.totalBorderSegments;
+      }
+
+      if (entry.depthMesh) {
+        entry.depthMesh.visible = entry.fillMat.opacity > 0.005;
       }
     }
   }

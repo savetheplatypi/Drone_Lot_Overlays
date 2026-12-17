@@ -37,6 +37,7 @@ export class GeospatialScene {
       canvas,
       alpha: true,
       antialias: true,
+      stencil: true,
       premultipliedAlpha: true,
       preserveDrawingBuffer: true,
     });
