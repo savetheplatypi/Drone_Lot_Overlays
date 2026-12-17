@@ -19,6 +19,52 @@ export function computeAnimationFactor(
   return smooth(Math.max(0, Math.min(fadeIn, fadeOut)));
 }
 
+/**
+ * Fits an exact 3D least-squares plane z = a*E + b*N + c to the DEM-draped lot vertices.
+ * Keeps the true 3D mountain slope while eliminating DEM ridge chord foldovers so the
+ * white perimeter stroke always sits 100% flush on the exact outer edge of the red fill.
+ */
+export function projectVerticesToBestFitSlopePlane(
+  pts: Array<[number, number, number]>
+): Array<[number, number, number]> {
+  const n = pts.length;
+  if (n < 3) return pts;
+
+  let sEE = 0,
+    sEN = 0,
+    sE = 0,
+    sNN = 0,
+    sN = 0,
+    sEZ = 0,
+    sNZ = 0,
+    sZ = 0;
+
+  for (let i = 0; i < n; i++) {
+    const [e, north, z] = pts[i];
+    sEE += e * e;
+    sEN += e * north;
+    sE += e;
+    sNN += north * north;
+    sN += north;
+    sEZ += e * z;
+    sNZ += north * z;
+    sZ += z;
+  }
+
+  // Solve 3x3 normal equations M * [a, b, c]^T = [sEZ, sNZ, sZ]^T
+  const M = new THREE.Matrix3().set(sEE, sEN, sE, sEN, sNN, sN, sE, sN, n);
+  const det = M.determinant();
+  if (Math.abs(det) < 1e-6) return pts;
+
+  const invM = M.clone().invert();
+  const rhs = new THREE.Vector3(sEZ, sNZ, sZ).applyMatrix3(invM);
+  const a = rhs.x;
+  const b = rhs.y;
+  const c = rhs.z;
+
+  return pts.map(([e, north]) => [e, north, a * e + b * north + c]);
+}
+
 export class KmlLotLayer {
   public readonly group = new THREE.Group();
   private lotMeshes = new Map<
@@ -49,8 +95,11 @@ export class KmlLotLayer {
     for (const lot of lots) {
       if (!lot.drapedVerticesEnu || lot.drapedVerticesEnu.length < 3) continue;
 
-      const pts = lot.drapedVerticesEnu;
-      // Triangulate in 2D horizontal (East, North) plane, then assign exact 3D DEM elevations (Up)
+      const rawPts = lot.drapedVerticesEnu;
+      const mode = lot.style.surfaceMode ?? 'slope_plane';
+      const pts = mode === 'slope_plane' ? projectVerticesToBestFitSlopePlane(rawPts) : rawPts;
+
+      // Triangulate in 2D horizontal (East, North) plane, then assign exact 3D sloped elevations
       const contour2d = pts.map(([e, n]) => new THREE.Vector2(e, n));
       const faces = THREE.ShapeUtils.triangulateShape(contour2d, []);
 
@@ -78,13 +127,12 @@ export class KmlLotLayer {
       const fillMesh = new THREE.Mesh(fillGeom, fillMat);
       fillMesh.renderOrder = 10;
 
-      // Closed 3D border using Three.js Line2 for razor-sharp variable pixel stroke width on Windows WebGL
+      // Closed 3D border using Three.js Line2 flush on the exact perimeter vertices
       const borderCoords: number[] = [];
       for (let i = 0; i < pts.length; i++) {
-        // Lift border +0.15m above fill to avoid any z-fighting
-        borderCoords.push(pts[i][0], pts[i][1], pts[i][2] + 0.15);
+        borderCoords.push(pts[i][0], pts[i][1], pts[i][2]);
       }
-      borderCoords.push(pts[0][0], pts[0][1], pts[0][2] + 0.15);
+      borderCoords.push(pts[0][0], pts[0][1], pts[0][2]);
 
       const lineGeom = new LineGeometry();
       lineGeom.setPositions(borderCoords);

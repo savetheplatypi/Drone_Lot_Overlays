@@ -44,6 +44,8 @@ export interface PendingLandmarkPick {
 
 export interface AppState {
   project: LotProject;
+  undoStack: LotProject[];
+  redoStack: LotProject[];
   projectFilePath: string | null;
   proxyVideoPath: string | null;
   proxyLoading: boolean;
@@ -105,6 +107,11 @@ export interface AppState {
   pinAutoSolveNonce: number;
   requestPinAutoSolve: () => void;
 
+  // Undo / Redo (Ctrl+Z / Ctrl+Y)
+  pushUndoSnapshot: () => void;
+  undo: () => void;
+  redo: () => void;
+
   // Settings & Fonts
   updateMapSettings: (patch: Partial<MapProviderSettings>) => void;
   setAvailableFonts: (fonts: string[]) => void;
@@ -113,6 +120,8 @@ export interface AppState {
 
 export const useProjectStore = create<AppState>((set) => ({
   project: createEmptyProject(),
+  undoStack: [],
+  redoStack: [],
   projectFilePath: null,
   proxyVideoPath: null,
   proxyLoading: false,
@@ -133,6 +142,8 @@ export const useProjectStore = create<AppState>((set) => ({
   setProject: (proj, filePath = null) =>
     set({
       project: proj,
+      undoStack: [],
+      redoStack: [],
       projectFilePath: filePath,
       currentFrame: 0,
       isPlaying: false,
@@ -229,6 +240,8 @@ export const useProjectStore = create<AppState>((set) => ({
   selectLabel: (id) => set({ selectedLabelId: id }),
   addLabel: (label) =>
     set((s) => ({
+      undoStack: [...s.undoStack.slice(-39), s.project],
+      redoStack: [],
       selectedLabelId: label.id,
       project: {
         ...s.project,
@@ -253,6 +266,8 @@ export const useProjectStore = create<AppState>((set) => ({
     })),
   removeLabel: (id) =>
     set((s) => ({
+      undoStack: [...s.undoStack.slice(-39), s.project],
+      redoStack: [],
       selectedLabelId: s.selectedLabelId === id ? null : s.selectedLabelId,
       project: {
         ...s.project,
@@ -265,6 +280,8 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => {
       if (!s.project.cameraTrack) return s;
       return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
         pendingLandmark: null,
         project: {
           ...s.project,
@@ -294,6 +311,8 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => {
       if (!s.project.cameraTrack) return s;
       return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
         pendingLandmark: null,
         project: {
           ...s.project,
@@ -308,6 +327,8 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => {
       if (!s.project.cameraTrack) return s;
       return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
         project: {
           ...s.project,
           cameraTrack: {
@@ -321,6 +342,8 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => {
       if (!s.project.cameraTrack) return s;
       return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
         pendingLandmark: null,
         project: {
           ...s.project,
@@ -346,6 +369,8 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => {
       if (!s.project.cameraTrack) return s;
       return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
         project: {
           ...s.project,
           cameraTrack: { ...s.project.cameraTrack, manualNudge: { ...DEFAULT_NUDGE } },
@@ -366,6 +391,32 @@ export const useProjectStore = create<AppState>((set) => ({
       };
     }),
   requestPinAutoSolve: () => set((s) => ({ pinAutoSolveNonce: s.pinAutoSolveNonce + 1 })),
+
+  pushUndoSnapshot: () =>
+    set((s) => ({
+      undoStack: [...s.undoStack.slice(-39), s.project],
+      redoStack: [],
+    })),
+  undo: () =>
+    set((s) => {
+      if (s.undoStack.length === 0) return s;
+      const prev = s.undoStack[s.undoStack.length - 1];
+      return {
+        project: prev,
+        undoStack: s.undoStack.slice(0, -1),
+        redoStack: [...s.redoStack.slice(-39), s.project],
+      };
+    }),
+  redo: () =>
+    set((s) => {
+      if (s.redoStack.length === 0) return s;
+      const next = s.redoStack[s.redoStack.length - 1];
+      return {
+        project: next,
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: s.redoStack.slice(0, -1),
+      };
+    }),
 
   updateMapSettings: (patch) =>
     set((s) => ({

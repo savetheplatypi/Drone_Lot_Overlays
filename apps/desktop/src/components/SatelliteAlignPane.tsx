@@ -49,10 +49,8 @@ function buildSatelliteTileUrl(settings: MapProviderSettings): string[] {
 export const SatelliteAlignPane: React.FC = () => {
   const {
     project,
-    activeTrackJobId,
     currentFrame,
     pendingLandmark,
-    pinAutoSolveNonce,
     setPendingLandmark,
     updateLandmark,
     setLandmarks,
@@ -62,7 +60,7 @@ export const SatelliteAlignPane: React.FC = () => {
     updateManualNudge,
     resetManualNudge,
     setTrackSmoothing,
-    requestPinAutoSolve,
+    pushUndoSnapshot,
   } = useProjectStore();
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -223,6 +221,10 @@ export const SatelliteAlignPane: React.FC = () => {
         .setLngLat([lm.lon, lm.lat])
         .addTo(map);
 
+      marker.on('dragstart', () => {
+        pushUndoSnapshot();
+      });
+
       marker.on('dragend', async () => {
         const ll = marker.getLngLat();
         updateLandmark(lm.id, { lat: ll.lat, lon: ll.lng });
@@ -237,9 +239,7 @@ export const SatelliteAlignPane: React.FC = () => {
         } catch {
           // Keep existing elevation if offline
         }
-        if ((useProjectStore.getState().project.cameraTrack?.landmarks.length ?? 0) >= 3) {
-          requestPinAutoSolve();
-        }
+        setStatusMsg('Pin moved — click "Solve 3D Alignment from Pins" when ready (or Ctrl+Z to undo).');
       });
 
       markersRef.current.push(marker);
@@ -263,6 +263,7 @@ export const SatelliteAlignPane: React.FC = () => {
     try {
       const res = await fetchTelemetryPreview(project.sourceVideo.path, project.originWgs84);
       if (res.available && res.intrinsics && res.frames && res.frames.length > 0) {
+        pushUndoSnapshot();
         setCameraTrack(
           {
             status: 'geo_aligned',
@@ -346,25 +347,20 @@ export const SatelliteAlignPane: React.FC = () => {
         demProvider: st.project.mapSettings.demProvider,
         mapboxToken: st.project.mapSettings.mapboxToken,
       });
+      pushUndoSnapshot();
       setCameraTrack({
         ...curTrack,
         status: 'geo_aligned',
         reprojectionErrorPx: res.reprojectionErrorPx,
         frames: res.frames,
       });
-      setStatusMsg(`3D Alignment updated (${res.reprojectionErrorPx.toFixed(2)}px RMSE).`);
+      setStatusMsg(`3D Alignment updated (${res.reprojectionErrorPx.toFixed(2)}px RMSE). Press Ctrl+Z to undo if needed.`);
     } catch (err) {
       setSolveError(err instanceof Error ? err.message : String(err));
     } finally {
       setSolving(false);
     }
   };
-
-  // Automatically re-solve alignment whenever a landmark pin finishes being dragged!
-  useEffect(() => {
-    if (pinAutoSolveNonce === 0) return;
-    handleSolveAlignment();
-  }, [pinAutoSolveNonce]);
 
   return (
     <div className="flex flex-col h-full text-xs">

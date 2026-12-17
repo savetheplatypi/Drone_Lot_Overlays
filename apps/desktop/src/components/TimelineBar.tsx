@@ -39,11 +39,18 @@ export const TimelineBar: React.FC = () => {
     isPlaying,
     trimStartFrame,
     trimEndFrame,
+    selectedLotId,
+    selectedLabelId,
+    inspectorTab,
     setCurrentFrame,
     setIsPlaying,
     setTrimRange,
+    selectLot,
+    selectLabel,
+    setInspectorTab,
     updateLotAnimation,
     updateLabelAnimation,
+    pushUndoSnapshot,
   } = useProjectStore();
 
   const tracksAreaRef = useRef<HTMLDivElement>(null);
@@ -74,6 +81,15 @@ export const TimelineBar: React.FC = () => {
     if (!video) return;
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    if (action.kind === 'lot') {
+      pushUndoSnapshot();
+      selectLot(action.id);
+      setInspectorTab('lots');
+    } else if (action.kind === 'label') {
+      pushUndoSnapshot();
+      selectLabel(action.id);
+      setInspectorTab('labels');
+    }
     setDrag(action);
     if (action.kind === 'playhead') {
       setIsPlaying(false);
@@ -268,10 +284,15 @@ export const TimelineBar: React.FC = () => {
             {visibleLots.map((lot) => {
               const leftPct = toPct(lot.animation.inFrame);
               const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
+              const isSelected = inspectorTab === 'lots' && selectedLotId === lot.id;
               return (
                 <div
                   key={lot.id}
-                  className="relative h-6 bg-[#171b24] border border-slate-800/80 rounded overflow-hidden"
+                  className={`relative h-6 rounded overflow-hidden border transition ${
+                    isSelected
+                      ? 'bg-[#212735] border-amber-400/70'
+                      : 'bg-[#171b24] border-slate-800/80'
+                  }`}
                 >
                   <div
                     style={{
@@ -279,8 +300,12 @@ export const TimelineBar: React.FC = () => {
                       width: `${widthPct}%`,
                       backgroundColor: lot.style.fillColor,
                     }}
-                    title={`${lot.name} (F${lot.animation.inFrame}–F${lot.animation.outFrame}) — Drag middle to move, drag edges to trim In/Out`}
-                    className="absolute inset-y-0.5 rounded flex items-center opacity-85 hover:opacity-100 transition-opacity shadow"
+                    title={`${lot.name} (F${lot.animation.inFrame}–F${lot.animation.outFrame}) — Click to select, drag middle to move, drag edges to trim In/Out`}
+                    className={`absolute inset-y-0.5 rounded flex items-center transition-all shadow ${
+                      isSelected
+                        ? 'opacity-100 ring-2 ring-white shadow-white/25'
+                        : 'opacity-80 hover:opacity-95'
+                    }`}
                   >
                     {/* Left IN Handle */}
                     <div
@@ -313,8 +338,13 @@ export const TimelineBar: React.FC = () => {
                       }
                       className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
                     >
-                      <span className="truncate">{lot.name}</span>
-                      <span className="font-mono text-[9px] opacity-80 ml-2 shrink-0">
+                      <span className="truncate flex items-center gap-1">
+                        {isSelected && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+                        )}
+                        {lot.name}
+                      </span>
+                      <span className="font-mono text-[9px] opacity-85 ml-2 shrink-0">
                         F{lot.animation.inFrame}–{lot.animation.outFrame}
                       </span>
                     </div>
@@ -343,15 +373,24 @@ export const TimelineBar: React.FC = () => {
             {project.labels.map((lb) => {
               const leftPct = toPct(lb.animation.inFrame);
               const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
+              const isSelected = selectedLabelId === lb.id;
               return (
                 <div
                   key={lb.id}
-                  className="relative h-6 bg-[#171b24] border border-slate-800/80 rounded overflow-hidden"
+                  className={`relative h-6 rounded overflow-hidden border transition ${
+                    isSelected
+                      ? 'bg-[#212735] border-amber-400/70'
+                      : 'bg-[#171b24] border-slate-800/80'
+                  }`}
                 >
                   <div
                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                    title={`Label "${lb.text}" (F${lb.animation.inFrame}–F${lb.animation.outFrame}) — Drag middle to move, drag edges to trim In/Out`}
-                    className="absolute inset-y-0.5 rounded bg-indigo-600/85 hover:bg-indigo-500 flex items-center transition-colors shadow"
+                    title={`Label "${lb.text}" (F${lb.animation.inFrame}–F${lb.animation.outFrame}) — Click to select, drag middle to move, drag edges to trim In/Out`}
+                    className={`absolute inset-y-0.5 rounded flex items-center transition-all shadow ${
+                      isSelected
+                        ? 'bg-indigo-500 ring-2 ring-amber-300 opacity-100'
+                        : 'bg-indigo-600/75 hover:bg-indigo-500/90 opacity-90'
+                    }`}
                   >
                     {/* Left IN Handle */}
                     <div
@@ -384,8 +423,13 @@ export const TimelineBar: React.FC = () => {
                       }
                       className="flex-1 h-full cursor-grab active:cursor-grabbing px-1.5 text-[10px] font-semibold text-white truncate flex items-center justify-between"
                     >
-                      <span className="truncate">T: {lb.text}</span>
-                      <span className="font-mono text-[9px] opacity-80 ml-2 shrink-0">
+                      <span className="truncate flex items-center gap-1">
+                        {isSelected && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-300 shrink-0" />
+                        )}
+                        T: {lb.text}
+                      </span>
+                      <span className="font-mono text-[9px] opacity-85 ml-2 shrink-0">
                         F{lb.animation.inFrame}–{lb.animation.outFrame}
                       </span>
                     </div>

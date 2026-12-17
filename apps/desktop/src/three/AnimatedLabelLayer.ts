@@ -4,10 +4,11 @@ import { computeAnimationFactor } from './KmlLotLayer';
 
 /**
  * Renders both label styles observed in real estate drone overlays:
- * 1. `ground_plane_3d`: High-DPI CanvasTexture laid directly in 3D perspective on the lot slope
- *    (e.g., "7.16 ACRES").
+ * 1. `ground_plane_3d`: Crisp high-DPI 3D text sitting on (or tilted upright above!) the lot slope
+ *    with full 3-axis rotation (Spin, Stand-Up Pitch Tilt, Bank Roll) — always rendered cleanly ON TOP
+ *    of the lot fill with pure bright foreground color.
  * 2. `callout_underline`: Native vector-crisp 2D Canvas typography with animated underline bar + dot
- *    anchored to exact projected 3D world coordinates (e.g., "Homesite 901" / "Andesite Pointe Homesite 8").
+ *    anchored to exact projected 3D world coordinates.
  */
 export class AnimatedLabelLayer {
   public readonly group3d = new THREE.Group();
@@ -38,21 +39,31 @@ export class AnimatedLabelLayer {
     const ctx = canvas.getContext('2d')!;
     ctx.clearRect(0, 0, w, h);
 
-    const stylePrefix = `${label.fontItalic ? 'italic ' : ''}${label.fontWeight} `;
-    ctx.font = `${stylePrefix}220px "${label.fontFamily}", Georgia, serif`;
+    const stylePrefix = `${label.fontItalic ? 'italic ' : ''}${Math.max(500, label.fontWeight)} `;
+    ctx.font = `${stylePrefix}230px "${label.fontFamily}", Georgia, serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    // Subtle soft drop shadow for legibility over sunlit mountain timber
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
-    ctx.shadowBlur = 18;
-    ctx.shadowOffsetY = 6;
+    // Crisp drop shadow + solid opaque fill (drawn twice so anti-aliased thin serifs never look washed out)
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 5;
+    ctx.fillStyle = label.fontColor;
+    ctx.fillText(label.text, w / 2, h / 2);
+
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
     ctx.fillStyle = label.fontColor;
     ctx.fillText(label.text, w / 2, h / 2);
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 16;
+    // LinearFilter prevents mipmap alpha bleed that made grazing-angle white text look pink over red fills
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
     tex.needsUpdate = true;
     return { tex, aspect: w / h };
   }
@@ -61,7 +72,6 @@ export class AnimatedLabelLayer {
     if (!lot || lot.drapedVerticesEnu.length < 3) {
       return new THREE.Vector3(0, 0, 1);
     }
-    // Newell's method normal for best-fit sloped terrain plane
     const pts = lot.drapedVerticesEnu;
     let nx = 0,
       ny = 0,
@@ -76,7 +86,7 @@ export class AnimatedLabelLayer {
     const normal = new THREE.Vector3(nx, ny, nz);
     if (normal.lengthSq() < 1e-6) return new THREE.Vector3(0, 0, 1);
     normal.normalize();
-    if (normal.z < 0) normal.negate(); // Ensure skyward normal (+Z Up in ENU)
+    if (normal.z < 0) normal.negate();
     return normal;
   }
 
@@ -88,7 +98,7 @@ export class AnimatedLabelLayer {
       if (label.mode !== 'ground_plane_3d') continue;
 
       const { tex, aspect } = this.buildGroundTextTexture(label);
-      const worldHeight = 14 * label.scale; // ~14 meters base height on mountainside
+      const worldHeight = 14 * label.scale;
       const worldWidth = worldHeight * aspect;
       const geom = new THREE.PlaneGeometry(worldWidth, worldHeight);
       const mat = new THREE.MeshBasicMaterial({
@@ -98,25 +108,31 @@ export class AnimatedLabelLayer {
         side: THREE.DoubleSide,
         depthTest: false,
         depthWrite: false,
+        toneMapped: false,
       });
 
       const mesh = new THREE.Mesh(geom, mat);
-      mesh.renderOrder = 30;
+      // High renderOrder guarantees 3D text ALWAYS renders brightly ON TOP of red fills & white borders
+      mesh.renderOrder = 100;
 
       const pos = new THREE.Vector3(
         label.anchorEnu[0] + label.offsetEnu[0],
         label.anchorEnu[1] + label.offsetEnu[1],
-        label.anchorEnu[2] + label.offsetEnu[2] + 1.2
+        label.anchorEnu[2] + label.offsetEnu[2] + 1.5
       );
       mesh.position.copy(pos);
 
+      // Base alignment to lot slope, then apply local Spin (Z), Stand-Up Pitch Tilt (X), and Bank Roll (Y)
       const normal = this.estimateLotPlaneNormal(label.lotId ? lotMap.get(label.lotId) : undefined);
       const qSlope = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
-      const qSpin = new THREE.Quaternion().setFromAxisAngle(
-        normal,
-        THREE.MathUtils.degToRad(label.rotationDeg)
+      const eulerLocal = new THREE.Euler(
+        THREE.MathUtils.degToRad(label.pitchDeg ?? 0),
+        THREE.MathUtils.degToRad(label.rollDeg ?? 0),
+        THREE.MathUtils.degToRad(label.rotationDeg),
+        'ZXY'
       );
-      mesh.quaternion.copy(qSpin.multiply(qSlope));
+      const qLocal = new THREE.Quaternion().setFromEuler(eulerLocal);
+      mesh.quaternion.copy(qSlope).multiply(qLocal);
 
       this.group3d.add(mesh);
       this.planeMeshes.set(label.id, { mesh, mat, tex });
@@ -140,8 +156,7 @@ export class AnimatedLabelLayer {
   }
 
   /**
-   * Renders crisp vector 2D Callout Labels (underlined text + endpoint dot) onto any 2D canvas
-   * (either live viewport overlay OR 4K offscreen alpha export canvas).
+   * Renders crisp vector 2D Callout Labels (underlined text + endpoint dot) onto any 2D canvas.
    */
   public draw2dCalloutLabels(
     ctx: CanvasRenderingContext2D,
@@ -152,7 +167,6 @@ export class AnimatedLabelLayer {
     canvasWidth: number,
     canvasHeight: number
   ): void {
-    // Scale typography proportionally from 1080p baseline to full 4K (3840x2160 = 2.0x)
     const dpiScale = canvasHeight / 1080;
 
     for (const label of labels) {
@@ -175,7 +189,6 @@ export class AnimatedLabelLayer {
       ).applyMatrix4(worldGroupMatrix);
 
       const ndc = worldPt.clone().project(camera);
-      // Skip if behind camera
       if (ndc.z < -1 || ndc.z > 1) continue;
 
       const sx = (ndc.x * 0.5 + 0.5) * canvasWidth;
@@ -214,14 +227,12 @@ export class AnimatedLabelLayer {
         lineProgress = factor;
       }
 
-      // Draw animated accent underline bar (e.g. dark forest green / black bar from reference)
       const currentBarW = barWidth * lineProgress;
       const barLeft = -barWidth / 2;
       ctx.globalAlpha = Math.min(1, factor * 1.15);
       ctx.fillStyle = label.accentColor;
       ctx.fillRect(barLeft, barY, currentBarW, barHeight);
 
-      // Draw crisp endpoint dot (matches reference "Homesite 901" & "Andesite Pointe Homesite 8")
       if (lineProgress > 0.05) {
         const dotRadius = Math.max(2, 3.2 * dpiScale);
         const dotX = barLeft + currentBarW + 8 * dpiScale;
@@ -232,7 +243,6 @@ export class AnimatedLabelLayer {
         ctx.fill();
       }
 
-      // Draw crisp editorial text above underline bar (clipped during underline_reveal)
       if (textAlpha > 0.01) {
         ctx.save();
         if (anim.preset === 'underline_reveal') {
@@ -241,7 +251,7 @@ export class AnimatedLabelLayer {
           ctx.clip();
         }
         ctx.globalAlpha = textAlpha;
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
         ctx.shadowBlur = 8 * dpiScale;
         ctx.shadowOffsetY = 2 * dpiScale;
         ctx.fillStyle = label.fontColor;

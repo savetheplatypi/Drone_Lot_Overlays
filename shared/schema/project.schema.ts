@@ -95,6 +95,8 @@ export interface LotStyle {
   strokeWidthPx: number;
   strokeOpacity: number;
   dashed: boolean;
+  /** 'slope_plane' keeps surveyor edges crisp & white border 100% flush on steep hillsides; 'raw_dem' conforms to every DEM bump */
+  surfaceMode?: 'slope_plane' | 'raw_dem';
 }
 
 export interface LotAnimation {
@@ -131,8 +133,12 @@ export interface AnimatedLabel {
   anchorEnu: [number, number, number];
   /** Screen/local offset in meters for fine label placement */
   offsetEnu: [number, number, number];
-  /** Rotation in degrees for ground_plane_3d or gentle callout tilt */
+  /** Spin rotation in degrees around the lot normal (or screen tilt for callout) */
   rotationDeg: number;
+  /** Pitch stand-up tilt in degrees for ground_plane_3d (0° = flat on slope, 90° = upright billboard) */
+  pitchDeg?: number;
+  /** Bank / roll tilt in degrees for ground_plane_3d */
+  rollDeg?: number;
   /** Scale multiplier for ground_plane_3d world size or callout size */
   scale: number;
   fontFamily: string;

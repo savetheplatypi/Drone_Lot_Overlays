@@ -47,8 +47,10 @@ export const LabelInspector: React.FC = () => {
       text: defaultText,
       mode,
       anchorEnu: anchor,
-      offsetEnu: [0, 0, mode === 'callout_underline' ? 4 : 1],
+      offsetEnu: [0, 0, mode === 'callout_underline' ? 4 : 3],
       rotationDeg: 0,
+      pitchDeg: mode === 'ground_plane_3d' ? 22 : 0,
+      rollDeg: 0,
       scale: 1.0,
       fontFamily: 'Georgia',
       fontWeight: 500,
@@ -129,8 +131,10 @@ export const LabelInspector: React.FC = () => {
               <div className="truncate">
                 <div className="font-medium truncate">{lb.text}</div>
                 <div className="text-[10px] text-slate-400">
-                  {lb.mode === 'callout_underline' ? 'Callout Underline' : '3D Ground Plane'} ·{' '}
-                  {lb.fontFamily}
+                  {lb.mode === 'callout_underline' ? 'Callout' : '3D Plane'} · {lb.fontFamily} ·{' '}
+                  <span className="font-mono text-indigo-300">
+                    F{lb.animation.inFrame}–F{lb.animation.outFrame}
+                  </span>
                 </div>
               </div>
               <button
@@ -302,7 +306,9 @@ export const LabelInspector: React.FC = () => {
 
           <div className="space-y-1">
             <div className="flex justify-between">
-              <span className="text-slate-300">Angle / Tilt</span>
+              <span className="text-slate-300">
+                {selectedLabel.mode === 'ground_plane_3d' ? 'Spin Rotation (Z)' : 'Angle / Tilt'}
+              </span>
               <span className="font-mono text-slate-400">{selectedLabel.rotationDeg.toFixed(1)}°</span>
             </div>
             <input
@@ -317,6 +323,55 @@ export const LabelInspector: React.FC = () => {
               className="w-full h-1.5"
             />
           </div>
+
+          {selectedLabel.mode === 'ground_plane_3d' && (
+            <>
+              <div className="space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-300">Stand-Up Tilt (Pitch X)</span>
+                  <span className="font-mono text-slate-400">
+                    {(selectedLabel.pitchDeg ?? 0).toFixed(1)}°
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-90}
+                  max={90}
+                  step={1}
+                  value={selectedLabel.pitchDeg ?? 0}
+                  onChange={(e) =>
+                    updateLabel(selectedLabel.id, { pitchDeg: parseFloat(e.target.value) })
+                  }
+                  className="w-full h-1.5"
+                />
+                <div className="flex justify-between text-[10px] text-slate-500">
+                  <span>-90°</span>
+                  <span>0° Flat</span>
+                  <span>+90° Upright</span>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-300">Bank Tilt (Roll Y)</span>
+                  <span className="font-mono text-slate-400">
+                    {(selectedLabel.rollDeg ?? 0).toFixed(1)}°
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-90}
+                  max={90}
+                  step={1}
+                  value={selectedLabel.rollDeg ?? 0}
+                  onChange={(e) =>
+                    updateLabel(selectedLabel.id, { rollDeg: parseFloat(e.target.value) })
+                  }
+                  className="w-full h-1.5"
+                />
+              </div>
+            </>
+          )}
 
           {[
             { name: 'Offset East (X)', idx: 0 },

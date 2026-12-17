@@ -6,10 +6,12 @@ import {
   FolderOpen,
   Layers,
   MapPin,
+  Redo2,
   Save,
   Settings,
   Sparkles,
   Type,
+  Undo2,
 } from 'lucide-react';
 import type { LotFeature, LotProject } from '@shared/schema/project.schema';
 import { useProjectStore } from './store/projectStore';
@@ -33,6 +35,8 @@ import { SettingsModal } from './components/SettingsModal';
 export const App: React.FC = () => {
   const {
     project,
+    undoStack,
+    redoStack,
     projectFilePath,
     trimStartFrame,
     trimEndFrame,
@@ -47,6 +51,8 @@ export const App: React.FC = () => {
     setInspectorTab,
     setTrackProgress,
     setAvailableFonts,
+    undo,
+    redo,
   } = useProjectStore();
 
   const [engineOnline, setEngineOnline] = useState(false);
@@ -81,6 +87,27 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [setAvailableFonts]);
+
+  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z Undo/Redo shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          useProjectStore.getState().redo();
+        } else {
+          useProjectStore.getState().undo();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        useProjectStore.getState().redo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const tryInstantTelemetryPreview = async (
     videoPath: string,
@@ -347,8 +374,24 @@ export const App: React.FC = () => {
           </button>
         </div>
 
-        {/* Project & Settings Icons */}
+        {/* Undo/Redo + Project & Settings Icons */}
         <div className="flex items-center gap-1.5">
+          <button
+            disabled={undoStack.length === 0}
+            onClick={undo}
+            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 disabled:opacity-35 text-slate-300"
+            title="Undo (Ctrl+Z)"
+          >
+            <Undo2 className="w-4 h-4" />
+          </button>
+          <button
+            disabled={redoStack.length === 0}
+            onClick={redo}
+            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 disabled:opacity-35 text-slate-300 mr-1"
+            title="Redo (Ctrl+Y)"
+          >
+            <Redo2 className="w-4 h-4" />
+          </button>
           <button
             onClick={handleOpenProject}
             className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"

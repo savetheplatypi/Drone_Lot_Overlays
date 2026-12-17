@@ -78,7 +78,7 @@ export const VideoViewport: React.FC = () => {
     addLandmark,
     updateLandmark,
     updateManualNudge,
-    requestPinAutoSolve,
+    pushUndoSnapshot,
     setPendingLandmark,
   } = useProjectStore();
 
@@ -93,7 +93,8 @@ export const VideoViewport: React.FC = () => {
   const [showOverlay, setShowOverlay] = useState(true);
   const [showPins, setShowPins] = useState(true);
   const [showTopo, setShowTopo] = useState(false);
-  const [moveLotMode, setMoveLotMode] = useState(false);
+  // Direct Lot Drag is ON by default so users can simply grab the red lot & glide it into place!
+  const [moveLotMode, setMoveLotMode] = useState(true);
   const [topoContours, setTopoContours] = useState<TopoContourLine[]>([]);
   const [topoLoading, setTopoLoading] = useState(false);
   const [checkerboardAlpha, setCheckerboardAlpha] = useState(false);
@@ -405,6 +406,7 @@ export const VideoViewport: React.FC = () => {
   // Pointer drag handlers for moving any landmark pin pixel-by-pixel on ANY frame
   const handlePinPointerDown = (e: React.PointerEvent, pinId: string) => {
     e.stopPropagation();
+    pushUndoSnapshot();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setDraggingPinId(pinId);
   };
@@ -426,10 +428,6 @@ export const VideoViewport: React.FC = () => {
     if (draggingPinId !== pinId) return;
     e.stopPropagation();
     setDraggingPinId(null);
-    // Automatically re-solve 3D alignment when user finishes dragging a pin!
-    if ((useProjectStore.getState().project.cameraTrack?.landmarks.length ?? 0) >= 3) {
-      requestPinAutoSolve();
-    }
   };
 
   // Direct 1-to-1 mouse drag to reposition the entire 3D Lot directly on the mountainside
@@ -439,6 +437,7 @@ export const VideoViewport: React.FC = () => {
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
     const gs = sceneRef.current;
+    pushUndoSnapshot();
 
     // Determine lot centroid depth from camera for exact 1-to-1 screen-space gliding
     const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
