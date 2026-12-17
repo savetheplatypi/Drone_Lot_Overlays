@@ -195,6 +195,15 @@ export async function fetchTopoContours(params: {
     isMajor: boolean;
     pointsEnu: Array<[number, number, number]>;
   }>;
+  terrainGrid: {
+    rows: number;
+    cols: number;
+    eMin: number;
+    eMax: number;
+    nMin: number;
+    nMax: number;
+    zValues: number[];
+  };
 }> {
   return postJson('/topo/contours', params);
 }

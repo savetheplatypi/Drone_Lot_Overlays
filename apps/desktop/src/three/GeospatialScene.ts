@@ -9,19 +9,19 @@ import type {
 import { KmlLotLayer } from './KmlLotLayer';
 import { AnimatedLabelLayer } from './AnimatedLabelLayer';
 import { TopoContourLayer, type TopoContourLine } from './TopoContourLayer';
+import { TerrainMeshLayer, type TerrainHeightGrid } from './TerrainMeshLayer';
 
 /**
  * Unified 3D Geospatial Scene in Three.js.
  *
- * Uses local ENU coordinates (+X East, +Y North, +Z Up in meters) so:
- * - v1 Tracked Drone Video Overlays apply exact calibrated intrinsics & per-frame drone poses.
- * - Future v2 3D Satellite Flythroughs simply attach a keyframeable camera & DEM terrain mesh
- *   to this exact same scene, reusing KmlLotLayer, AnimatedLabelLayer, and AlphaExporter.
+ * Uses local ENU coordinates (+X East, +Y North, +Z Up in meters) with an invisible 3D DEM
+ * Terrain Depth Occluder so far-side lots tuck naturally behind mountain ridges.
  */
 export class GeospatialScene {
   public readonly scene = new THREE.Scene();
   public readonly camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 50000);
   public readonly worldGroup = new THREE.Group();
+  public readonly terrainLayer = new TerrainMeshLayer();
   public readonly topoLayer = new TopoContourLayer();
   public readonly lotLayer = new KmlLotLayer();
   public readonly labelLayer = new AnimatedLabelLayer();
@@ -46,10 +46,15 @@ export class GeospatialScene {
 
     // ENU Z-up coordinate convention
     this.camera.up.set(0, 0, 1);
+    this.worldGroup.add(this.terrainLayer.group);
     this.worldGroup.add(this.topoLayer.group);
     this.worldGroup.add(this.lotLayer.group);
     this.worldGroup.add(this.labelLayer.group3d);
     this.scene.add(this.worldGroup);
+  }
+
+  public syncTerrainGrid(grid: TerrainHeightGrid | null): void {
+    this.terrainLayer.syncTerrainGrid(grid);
   }
 
   public syncTopoContours(contours: TopoContourLine[]): void {
@@ -127,7 +132,7 @@ export class GeospatialScene {
   }
 
   public syncContent(lots: LotFeature[], labels: AnimatedLabel[]): void {
-    this.lotLayer.syncLots(lots, this.width, this.height);
+    this.lotLayer.syncLots(lots, this.width, this.height, this.terrainLayer.currentGrid);
     this.labelLayer.sync3dLabels(labels, lots);
   }
 
@@ -177,6 +182,7 @@ export class GeospatialScene {
   }
 
   public dispose(): void {
+    this.terrainLayer.dispose();
     this.topoLayer.dispose();
     this.lotLayer.dispose();
     this.labelLayer.dispose();

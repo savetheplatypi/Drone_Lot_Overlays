@@ -3,6 +3,7 @@ import { Line2 } from 'three/examples/jsm/lines/Line2.js';
 import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import type { LotFeature } from '@shared/schema/project.schema';
+import { sampleTerrainGridZ, type TerrainHeightGrid } from './TerrainMeshLayer';
 
 export function computeAnimationFactor(
   frame: number,
@@ -20,10 +21,71 @@ export function computeAnimationFactor(
 }
 
 /**
- * Fits an exact 3D least-squares plane z = a*E + b*N + c to the DEM-draped lot vertices.
- * Keeps the true 3D mountain slope while eliminating DEM ridge chord foldovers so the
- * white perimeter stroke always sits 100% flush on the exact outer edge of the red fill.
+ * Recursively subdivides a 2D (E, N) triangle until every edge is <= maxEdgeMeters,
+ * then drapes every interior & perimeter vertex directly onto the exact shared 3D DEM surface.
+ *
+ * Guarantees:
+ * - Zero long chord triangles poking outside the white border across curved ridges
+ * - Exact conformity to the cyan 3D topo contour surface
+ * - Clean ridge occlusion against the invisible TerrainMeshLayer depth holdout
  */
+function appendSubdividedTerrainTriangle(
+  outPositions: number[],
+  a: [number, number, number],
+  b: [number, number, number],
+  c: [number, number, number],
+  grid: TerrainHeightGrid | null,
+  liftMeters: number,
+  maxEdgeMeters = 10.0,
+  depth = 0
+): void {
+  const dab = Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const dbc = Math.hypot(b[0] - c[0], b[1] - c[1]);
+  const dca = Math.hypot(c[0] - a[0], c[1] - a[1]);
+  const longest = Math.max(dab, dbc, dca);
+
+  if (longest > maxEdgeMeters && depth < 5 && grid) {
+    // Split longest edge cleanly so subdivided triangles stay well-shaped
+    if (dab >= dbc && dab >= dca) {
+      const mx = (a[0] + b[0]) * 0.5;
+      const my = (a[1] + b[1]) * 0.5;
+      const mz = sampleTerrainGridZ(grid, mx, my, (a[2] + b[2]) * 0.5);
+      const m: [number, number, number] = [mx, my, mz];
+      appendSubdividedTerrainTriangle(outPositions, a, m, c, grid, liftMeters, maxEdgeMeters, depth + 1);
+      appendSubdividedTerrainTriangle(outPositions, m, b, c, grid, liftMeters, maxEdgeMeters, depth + 1);
+      return;
+    }
+    if (dbc >= dab && dbc >= dca) {
+      const mx = (b[0] + c[0]) * 0.5;
+      const my = (b[1] + c[1]) * 0.5;
+      const mz = sampleTerrainGridZ(grid, mx, my, (b[2] + c[2]) * 0.5);
+      const m: [number, number, number] = [mx, my, mz];
+      appendSubdividedTerrainTriangle(outPositions, b, m, a, grid, liftMeters, maxEdgeMeters, depth + 1);
+      appendSubdividedTerrainTriangle(outPositions, m, c, a, grid, liftMeters, maxEdgeMeters, depth + 1);
+      return;
+    }
+    const mx = (c[0] + a[0]) * 0.5;
+    const my = (c[1] + a[1]) * 0.5;
+    const mz = sampleTerrainGridZ(grid, mx, my, (c[2] + a[2]) * 0.5);
+    const m: [number, number, number] = [mx, my, mz];
+    appendSubdividedTerrainTriangle(outPositions, c, m, b, grid, liftMeters, maxEdgeMeters, depth + 1);
+    appendSubdividedTerrainTriangle(outPositions, m, a, b, grid, liftMeters, maxEdgeMeters, depth + 1);
+    return;
+  }
+
+  outPositions.push(
+    a[0],
+    a[1],
+    a[2] + liftMeters,
+    b[0],
+    b[1],
+    b[2] + liftMeters,
+    c[0],
+    c[1],
+    c[2] + liftMeters
+  );
+}
+
 export function projectVerticesToBestFitSlopePlane(
   pts: Array<[number, number, number]>
 ): Array<[number, number, number]> {
@@ -51,18 +113,12 @@ export function projectVerticesToBestFitSlopePlane(
     sZ += z;
   }
 
-  // Solve 3x3 normal equations M * [a, b, c]^T = [sEZ, sNZ, sZ]^T
   const M = new THREE.Matrix3().set(sEE, sEN, sE, sEN, sNN, sN, sE, sN, n);
-  const det = M.determinant();
-  if (Math.abs(det) < 1e-6) return pts;
+  if (Math.abs(M.determinant()) < 1e-6) return pts;
 
   const invM = M.clone().invert();
   const rhs = new THREE.Vector3(sEZ, sNZ, sZ).applyMatrix3(invM);
-  const a = rhs.x;
-  const b = rhs.y;
-  const c = rhs.z;
-
-  return pts.map(([e, north]) => [e, north, a * e + b * north + c]);
+  return pts.map(([e, north]) => [e, north, rhs.x * e + rhs.y * north + rhs.z]);
 }
 
 export class KmlLotLayer {
@@ -89,26 +145,50 @@ export class KmlLotLayer {
     this.group.clear();
   }
 
-  public syncLots(lots: LotFeature[], viewportWidth: number, viewportHeight: number): void {
+  public syncLots(
+    lots: LotFeature[],
+    viewportWidth: number,
+    viewportHeight: number,
+    terrainGrid: TerrainHeightGrid | null = null
+  ): void {
     this.dispose();
 
     for (const lot of lots) {
       if (!lot.drapedVerticesEnu || lot.drapedVerticesEnu.length < 3) continue;
 
       const rawPts = lot.drapedVerticesEnu;
-      const mode = lot.style.surfaceMode ?? 'slope_plane';
-      const pts = mode === 'slope_plane' ? projectVerticesToBestFitSlopePlane(rawPts) : rawPts;
+      // Default to exact DEM terrain draping onto the shared heightfield (with true ridge occlusion!)
+      const mode = lot.style.surfaceMode ?? 'raw_dem';
+      const useTerrainHoldout = mode !== 'slope_plane' && terrainGrid !== null;
 
-      // Triangulate in 2D horizontal (East, North) plane, then assign exact 3D sloped elevations
+      let pts: Array<[number, number, number]>;
+      if (mode === 'slope_plane') {
+        pts = projectVerticesToBestFitSlopePlane(rawPts);
+      } else if (terrainGrid) {
+        // Resample every perimeter vertex directly from the shared DEM grid so borders match topo 100%
+        pts = rawPts.map(([e, n, z]) => [e, n, sampleTerrainGridZ(terrainGrid, e, n, z)]);
+      } else {
+        pts = rawPts;
+      }
+
       const contour2d = pts.map(([e, n]) => new THREE.Vector2(e, n));
       const faces = THREE.ShapeUtils.triangulateShape(contour2d, []);
 
+      const fillLift = useTerrainHoldout ? 1.0 : 0.0;
+      const borderLift = useTerrainHoldout ? 1.45 : 0.15;
+
       const positions: number[] = [];
       for (const [a, b, c] of faces) {
-        const va = pts[a];
-        const vb = pts[b];
-        const vc = pts[c];
-        positions.push(va[0], va[1], va[2], vb[0], vb[1], vb[2], vc[0], vc[1], vc[2]);
+        appendSubdividedTerrainTriangle(
+          positions,
+          pts[a],
+          pts[b],
+          pts[c],
+          useTerrainHoldout ? terrainGrid : null,
+          fillLift,
+          10.0,
+          0
+        );
       }
 
       const fillGeom = new THREE.BufferGeometry();
@@ -121,18 +201,18 @@ export class KmlLotLayer {
         opacity: lot.style.fillOpacity,
         side: THREE.DoubleSide,
         depthWrite: false,
-        depthTest: false,
+        depthTest: useTerrainHoldout,
       });
 
       const fillMesh = new THREE.Mesh(fillGeom, fillMat);
       fillMesh.renderOrder = 10;
 
-      // Closed 3D border using Three.js Line2 flush on the exact perimeter vertices
+      // Closed 3D border flush on the exact subdivided DEM perimeter
       const borderCoords: number[] = [];
       for (let i = 0; i < pts.length; i++) {
-        borderCoords.push(pts[i][0], pts[i][1], pts[i][2]);
+        borderCoords.push(pts[i][0], pts[i][1], pts[i][2] + borderLift);
       }
-      borderCoords.push(pts[0][0], pts[0][1], pts[0][2]);
+      borderCoords.push(pts[0][0], pts[0][1], pts[0][2] + borderLift);
 
       const lineGeom = new LineGeometry();
       lineGeom.setPositions(borderCoords);
@@ -146,7 +226,7 @@ export class KmlLotLayer {
         dashScale: 0.15,
         dashSize: 3,
         gapSize: 2,
-        depthTest: false,
+        depthTest: useTerrainHoldout,
         depthWrite: false,
         resolution: new THREE.Vector2(viewportWidth, viewportHeight),
       });

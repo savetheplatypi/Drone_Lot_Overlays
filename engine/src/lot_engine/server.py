@@ -33,7 +33,7 @@ from .geo.enu_projection import (
     wgs84_to_enu,
 )
 from .geo.kml_parser import parse_kml_or_kmz
-from .geo.topo_contours import generate_topo_contours_enu
+from .geo.topo_contours import generate_topo_and_terrain_enu
 from .geo.visual_matcher import (
     auto_calibrate_telemetry_multiframe,
     auto_match_satellite_to_frame,
@@ -729,7 +729,7 @@ def api_dem_sample(req: DemSampleRequest) -> Dict[str, Any]:
 
 @app.post("/topo/contours")
 def api_topo_contours(req: TopoContoursRequest) -> Dict[str, Any]:
-    """Generate 3D ENU topographic elevation contour polylines around originWgs84."""
+    """Generate 3D ENU topographic contour polylines AND the shared 3D DEM terrain heightfield grid."""
     origin = EnuOrigin(
         lat_deg=req.originWgs84["lat"],
         lon_deg=req.originWgs84["lon"],
@@ -737,14 +737,14 @@ def api_topo_contours(req: TopoContoursRequest) -> Dict[str, Any]:
     )
     dem = DemProvider(provider=req.demProvider, mapbox_token=req.mapboxToken)
     bias = dem.compute_us_datum_bias(origin.lat_deg, origin.lon_deg)
-    contours = generate_topo_contours_enu(
+    contours, terrain_grid = generate_topo_and_terrain_enu(
         origin=origin,
         dem=dem,
         radius_meters=req.radiusMeters,
         interval_m=req.intervalMeters,
         datum_bias_m=bias,
     )
-    return {"contours": contours}
+    return {"contours": contours, "terrainGrid": terrain_grid}
 
 
 @app.post("/align/auto-calibrate")

@@ -24,15 +24,15 @@ export class TopoContourLayer {
     this.minorMat = new THREE.LineBasicMaterial({
       color: 0x38bdf8, // Sky-cyan thin minor contours (every 10m)
       transparent: true,
-      opacity: 0.42,
-      depthTest: false,
+      opacity: 0.45,
+      depthTest: true,
       depthWrite: false,
     });
     this.majorMat = new THREE.LineBasicMaterial({
       color: 0x22d3ee, // Brighter cyan index contours (every 50m)
       transparent: true,
-      opacity: 0.82,
-      depthTest: false,
+      opacity: 0.85,
+      depthTest: true,
       depthWrite: false,
     });
     this.group.visible = false;
@@ -55,7 +55,8 @@ export class TopoContourLayer {
       for (let i = 0; i < pts.length - 1; i++) {
         const a = pts[i];
         const b = pts[i + 1];
-        target.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+        // Lift +0.6m above the invisible terrain depth occluder so front-facing topo lines stay crisp
+        target.push(a[0], a[1], a[2] + 0.6, b[0], b[1], b[2] + 0.6);
       }
     }
 

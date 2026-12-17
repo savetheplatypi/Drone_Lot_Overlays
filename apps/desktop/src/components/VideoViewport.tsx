@@ -68,6 +68,7 @@ interface ProjectedPin {
 export const VideoViewport: React.FC = () => {
   const {
     project,
+    terrainGrid,
     proxyVideoPath,
     proxyLoading,
     currentFrame,
@@ -78,6 +79,7 @@ export const VideoViewport: React.FC = () => {
     addLandmark,
     updateLandmark,
     updateManualNudge,
+    setTerrainGrid,
     pushUndoSnapshot,
     setPendingLandmark,
   } = useProjectStore();
@@ -89,6 +91,7 @@ export const VideoViewport: React.FC = () => {
   const calloutCanvasRef = useRef<HTMLCanvasElement>(null);
   const sceneRef = useRef<GeospatialScene | null>(null);
   const showOverlayRef = useRef(true);
+  const loopWorkRangeRef = useRef(true);
 
   const [showOverlay, setShowOverlay] = useState(true);
   const [showPins, setShowPins] = useState(false);
@@ -187,6 +190,7 @@ export const VideoViewport: React.FC = () => {
 
     const gs = new GeospatialScene(canvas, viewportBox.width, viewportBox.height);
     const st = useProjectStore.getState();
+    gs.syncTerrainGrid(st.terrainGrid);
     gs.syncContent(st.project.lots, st.project.labels);
     gs.syncTopoContours(topoContours);
     gs.setTopoVisible(showTopo);
@@ -198,13 +202,14 @@ export const VideoViewport: React.FC = () => {
     };
   }, [hasVideo]);
 
-  // Fetch 3D DEM topographic contours around originWgs84 whenever user turns Topo on (cached in state)
+  // Always fetch shared 3D DEM terrain heightfield + topo contours whenever originWgs84 loads
+  // so 3D ridge occlusion & exact interior DEM lot draping are active immediately!
   useEffect(() => {
     if (!project.originWgs84) {
       setTopoContours([]);
+      setTerrainGrid(null);
       return;
     }
-    if (!showTopo) return;
     let cancelled = false;
     setTopoLoading(true);
     fetchTopoContours({
@@ -215,7 +220,10 @@ export const VideoViewport: React.FC = () => {
       mapboxToken: project.mapSettings.mapboxToken,
     })
       .then((res) => {
-        if (!cancelled) setTopoContours(res.contours);
+        if (!cancelled) {
+          setTopoContours(res.contours);
+          setTerrainGrid(res.terrainGrid ?? null);
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -225,20 +233,22 @@ export const VideoViewport: React.FC = () => {
       cancelled = true;
     };
   }, [
-    showTopo,
     project.originWgs84?.lat,
     project.originWgs84?.lon,
     project.originWgs84?.altMeters,
     project.mapSettings.demProvider,
     project.mapSettings.mapboxToken,
+    setTerrainGrid,
   ]);
 
-  // Keep Three.js TopoContourLayer synced & toggled cleanly
+  // Keep Three.js Terrain Holdout, Lots, and TopoContourLayer synced cleanly
   useEffect(() => {
     if (!sceneRef.current) return;
+    sceneRef.current.syncTerrainGrid(terrainGrid);
+    sceneRef.current.syncContent(project.lots, project.labels);
     sceneRef.current.syncTopoContours(topoContours);
     sceneRef.current.setTopoVisible(showTopo);
-  }, [topoContours, showTopo, hasVideo]);
+  }, [terrainGrid, topoContours, showTopo, project.lots, project.labels, hasVideo]);
 
   // Resize WebGL & Callout canvas cleanly
   useEffect(() => {
@@ -259,11 +269,22 @@ export const VideoViewport: React.FC = () => {
     sceneRef.current.syncContent(project.lots, project.labels);
   }, [project.lots, project.labels, hasVideo]);
 
-  // Control play / pause cleanly
+  // Control play / pause cleanly — ALWAYS start from exact playhead position!
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !streamUrl) return;
     if (isPlaying) {
+      const st = useProjectStore.getState();
+      const vMeta = st.project.sourceVideo;
+      if (vMeta) {
+        const targetSec = st.currentFrame / vMeta.fps;
+        if (vid.readyState >= 1 && Math.abs(vid.currentTime - targetSec) > 0.02) {
+          vid.currentTime = targetSec;
+        }
+        // Only loop inside Work Range if playback started inside [trimStartFrame, trimEndFrame]
+        loopWorkRangeRef.current =
+          st.currentFrame >= st.trimStartFrame && st.currentFrame < st.trimEndFrame;
+      }
       vid.play().catch(() => setIsPlaying(false));
     } else {
       vid.pause();
@@ -295,9 +316,12 @@ export const VideoViewport: React.FC = () => {
       let activeFrame = st.currentFrame;
       if (st.isPlaying && vid && vMeta && !vid.paused && vid.readyState >= 2) {
         activeFrame = Math.round(vid.currentTime * vMeta.fps);
-        if (activeFrame >= st.trimEndFrame) {
+        const maxF = Math.max(1, vMeta.frameCount - 1);
+        if (loopWorkRangeRef.current && activeFrame >= st.trimEndFrame) {
           activeFrame = st.trimStartFrame;
           vid.currentTime = st.trimStartFrame / vMeta.fps;
+        } else if (activeFrame >= maxF) {
+          st.setIsPlaying(false);
         }
         if (activeFrame !== lastReportedFrame) {
           lastReportedFrame = activeFrame;

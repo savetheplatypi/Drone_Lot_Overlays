@@ -10,6 +10,7 @@ import type {
   SourceVideoMeta,
   Wgs84Origin,
 } from '@shared/schema/project.schema';
+import type { TerrainHeightGrid } from '../three/TerrainMeshLayer';
 
 const DEFAULT_MAP_SETTINGS: MapProviderSettings = {
   satelliteProvider: 'esri',
@@ -66,6 +67,8 @@ export interface AppState {
   trackProgress: { active: boolean; progress: number; message: string; error?: string | null };
   /** Loaded custom/system fonts */
   availableFonts: string[];
+  /** Shared 3D DEM heightfield grid for terrain depth occlusion & interior lot draping */
+  terrainGrid: TerrainHeightGrid | null;
 
   // Actions
   setProject: (proj: LotProject, filePath?: string | null) => void;
@@ -103,6 +106,8 @@ export interface AppState {
   updateManualNudge: (patch: Partial<ManualNudge>) => void;
   resetManualNudge: () => void;
   setTrackSmoothing: (strength: number) => void;
+  setFocalLengthMmEq: (mmEq: number) => void;
+  setTerrainGrid: (grid: TerrainHeightGrid | null) => void;
   /** Monotonic trigger to request auto-solving alignment after dragging a landmark pin */
   pinAutoSolveNonce: number;
   requestPinAutoSolve: () => void;
@@ -138,6 +143,7 @@ export const useProjectStore = create<AppState>((set) => ({
   inspectorTab: 'align',
   trackProgress: { active: false, progress: 0, message: '' },
   availableFonts: ['Georgia', 'Times New Roman', 'Garamond', 'Segoe UI', 'Arial', 'Helvetica Neue'],
+  terrainGrid: null,
 
   setProject: (proj, filePath = null) =>
     set({
@@ -390,6 +396,24 @@ export const useProjectStore = create<AppState>((set) => ({
         },
       };
     }),
+  setFocalLengthMmEq: (mmEq) =>
+    set((s) => {
+      if (!s.project.cameraTrack) return s;
+      const intr = s.project.cameraTrack.intrinsics;
+      const clamped = Math.max(14, Math.min(200, mmEq));
+      // 35mm full-frame horizontal width = 36.0mm => fx = (mmEq / 36.0) * width
+      const fPx = (clamped / 36.0) * intr.width;
+      return {
+        project: {
+          ...s.project,
+          cameraTrack: {
+            ...s.project.cameraTrack,
+            intrinsics: { ...intr, fx: fPx, fy: fPx },
+          },
+        },
+      };
+    }),
+  setTerrainGrid: (grid) => set({ terrainGrid: grid }),
   requestPinAutoSolve: () => set((s) => ({ pinAutoSolveNonce: s.pinAutoSolveNonce + 1 })),
 
   pushUndoSnapshot: () =>

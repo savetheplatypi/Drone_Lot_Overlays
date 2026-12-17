@@ -10,7 +10,7 @@ interface ExportDialogProps {
 }
 
 export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => {
-  const { project, trimStartFrame, trimEndFrame } = useProjectStore();
+  const { project, terrainGrid, trimStartFrame, trimEndFrame } = useProjectStore();
   const [codec, setCodec] = useState<ExportCodecPreset>('prores_4444');
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -43,6 +43,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose }) => 
     try {
       const res = await runAlphaExport({
         project,
+        terrainGrid,
         codec,
         outputPath: outPath,
         startFrame: trimStartFrame,

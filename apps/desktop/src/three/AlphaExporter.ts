@@ -7,9 +7,11 @@ import {
 } from '../services/sidecarClient';
 import { GeospatialScene } from './GeospatialScene';
 import { getSmoothedPoseForFrame } from './poseSmoothing';
+import type { TerrainHeightGrid } from './TerrainMeshLayer';
 
 export interface AlphaExportOptions {
   project: LotProject;
+  terrainGrid?: TerrainHeightGrid | null;
   codec: ExportCodecPreset;
   outputPath: string;
   startFrame: number;
@@ -28,7 +30,8 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
   outputPath: string;
   framesWritten: number;
 }> {
-  const { project, codec, outputPath, startFrame, endFrame, onProgress, signal } = opts;
+  const { project, terrainGrid = null, codec, outputPath, startFrame, endFrame, onProgress, signal } =
+    opts;
   const video = project.sourceVideo;
   const track = project.cameraTrack;
   if (!video || !track || track.frames.length === 0) {
@@ -51,6 +54,8 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
   if (!compCtx) throw new Error('Failed to create 2D composite canvas context.');
 
   const scene = new GeospatialScene(webglCanvas, width, height);
+  scene.syncTerrainGrid(terrainGrid);
+  scene.setTopoVisible(false); // Never export viewport topo lines
   scene.applyIntrinsics(track.intrinsics);
   scene.applyManualNudge(track.manualNudge);
   scene.syncContent(project.lots, project.labels);

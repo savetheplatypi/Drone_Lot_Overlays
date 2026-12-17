@@ -95,9 +95,12 @@ def test_instant_telemetry_preview_and_auto_match_on_lot901():
         json={"originWgs84": origin, "radiusMeters": 420.0, "intervalMeters": 10.0},
     )
     assert tc.status_code == 200
-    contours = tc.json()["contours"]
+    tc_body = tc.json()
+    contours = tc_body["contours"]
+    tgrid = tc_body["terrainGrid"]
     assert len(contours) >= 15
-    print(f"Generated {len(contours)} 3D DEM topo contour polylines around Lot 901")
+    assert tgrid["rows"] == 64 and tgrid["cols"] == 64 and len(tgrid["zValues"]) == 4096
+    print(f"Generated {len(contours)} 3D DEM topo contour polylines + 64x64 terrain depth grid")
 
     # 5. Multi-frame 3-frame DJI + Satellite auto-calibration across F0..F1400
     cal = client.post(

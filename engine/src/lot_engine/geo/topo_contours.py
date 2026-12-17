@@ -8,7 +8,7 @@ in the viewport to visually verify terrain height & canopy offset against the dr
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import cv2
 import numpy as np
@@ -17,7 +17,7 @@ from .dem_provider import DemProvider
 from .enu_projection import EnuOrigin, wgs84_batch_to_enu
 
 
-def generate_topo_contours_enu(
+def generate_topo_and_terrain_enu(
     origin: EnuOrigin,
     dem: DemProvider,
     radius_meters: float = 420.0,
@@ -25,9 +25,11 @@ def generate_topo_contours_enu(
     interval_m: float = 10.0,
     major_interval_m: float = 50.0,
     datum_bias_m: float = 0.0,
-) -> List[Dict[str, Any]]:
-    """Sample a DEM grid around `origin` and extract smooth 3D ENU contour polylines."""
-    # Convert meter radius to approximate lat/lon span
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Sample a DEM grid around `origin` and return BOTH:
+    1. Smooth 3D ENU elevation contour polylines (minor 10m + major 50m)
+    2. Compact 3D ENU terrain heightfield grid for Three.js depth occlusion & exact interior lot draping.
+    """
     dlat = radius_meters / 111320.0
     dlon = radius_meters / (111320.0 * max(0.2, math.cos(math.radians(origin.lat_deg))))
 
@@ -44,7 +46,7 @@ def generate_topo_contours_enu(
     # Light Gaussian smooth (sigma=0.8) so 30m DEM stairs become smooth natural mountain contours
     elevs_smooth = cv2.GaussianBlur(elevs.astype(np.float32), (5, 5), 0.8).astype(np.float64)
 
-    # Precompute ENU E, N coordinates for the grid
+    # Precompute ENU E, N, U coordinates for the grid
     enu_grid = wgs84_batch_to_enu(
         [(la, lo, float(al)) for (la, lo), al in zip(flat_pts, elevs_smooth.ravel().tolist())],
         origin,
@@ -53,11 +55,28 @@ def generate_topo_contours_enu(
     e_min, e_max = float(elevs_smooth.min()), float(elevs_smooth.max())
     start_level = math.ceil(e_min / interval_m) * interval_m
     end_level = math.floor(e_max / interval_m) * interval_m
+
+    e_axis = enu_grid[0, :, 0]  # East across columns (x)
+    n_axis = enu_grid[:, 0, 1]  # North across rows (y)
+
+    # Downsample heightfield to 64x64 for lightweight Three.js depth occluder & lot interior draping
+    mesh_n = 64
+    z_rel_full = (enu_grid[:, :, 2]).astype(np.float32)
+    z_rel_mesh = cv2.resize(z_rel_full, (mesh_n, mesh_n), interpolation=cv2.INTER_LINEAR)
+    terrain_grid = {
+        "rows": mesh_n,
+        "cols": mesh_n,
+        "eMin": round(float(e_axis[0]), 2),
+        "eMax": round(float(e_axis[-1]), 2),
+        "nMin": round(float(n_axis[0]), 2),
+        "nMax": round(float(n_axis[-1]), 2),
+        "zValues": [round(float(z), 2) for z in z_rel_mesh.ravel().tolist()],
+    }
+
     if end_level < start_level:
-        return []
+        return [], terrain_grid
 
     levels = np.arange(start_level, end_level + 0.1, interval_m)
-    # Guard against extreme vertical cliffs producing too many lines
     if len(levels) > 65:
         interval_m *= 2.0
         levels = np.arange(
@@ -66,21 +85,19 @@ def generate_topo_contours_enu(
             interval_m,
         )
 
-    e_axis = enu_grid[0, :, 0]  # East across columns (x)
-    n_axis = enu_grid[:, 0, 1]  # North across rows (y)
-
     contours_out: List[Dict[str, Any]] = []
     for lvl in levels:
         mask = (elevs_smooth >= lvl).astype(np.uint8) * 255
         found, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         u_rel = float(lvl - origin.alt_m)
-        is_major = bool(abs(round(float(lvl) / major_interval_m) * major_interval_m - float(lvl)) < 0.01)
+        is_major = bool(
+            abs(round(float(lvl) / major_interval_m) * major_interval_m - float(lvl)) < 0.01
+        )
 
         for cnt in found:
             if len(cnt) < 4:
                 continue
             pts_px = cnt.reshape(-1, 2)
-            # Split contour segments that hug the outer bounding box border (mask boundary artifacts)
             segment: List[List[float]] = []
             for cx_i, cy_i in pts_px:
                 on_border = (
@@ -113,4 +130,26 @@ def generate_topo_contours_enu(
                     }
                 )
 
-    return contours_out
+    return contours_out, terrain_grid
+
+
+def generate_topo_contours_enu(
+    origin: EnuOrigin,
+    dem: DemProvider,
+    radius_meters: float = 420.0,
+    grid_size: int = 96,
+    interval_m: float = 10.0,
+    major_interval_m: float = 50.0,
+    datum_bias_m: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Backwards-compatible wrapper returning only the contour polylines."""
+    contours, _ = generate_topo_and_terrain_enu(
+        origin=origin,
+        dem=dem,
+        radius_meters=radius_meters,
+        grid_size=grid_size,
+        interval_m=interval_m,
+        major_interval_m=major_interval_m,
+        datum_bias_m=datum_bias_m,
+    )
+    return contours

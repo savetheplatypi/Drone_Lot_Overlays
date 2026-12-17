@@ -75,6 +75,7 @@ export const SatelliteAlignPane: React.FC = () => {
     updateManualNudge,
     resetManualNudge,
     setTrackSmoothing,
+    setFocalLengthMmEq,
     setTrackProgress,
     pushUndoSnapshot,
   } = useProjectStore();
@@ -554,6 +555,47 @@ export const SatelliteAlignPane: React.FC = () => {
                 <span>Raw (0%)</span>
                 <span>75% Default</span>
                 <span>Max (100%)</span>
+              </div>
+            </div>
+          )}
+
+          {/* Lens Focal Length (35mm eq) Calibration Slider & Quick Drone Presets */}
+          {track && (
+            <div className="p-2.5 rounded bg-surface border border-border space-y-1.5">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-200 font-medium">Lens Focal Length (35mm eq)</span>
+                <span className="font-mono text-sky-300">
+                  {((track.intrinsics.fx / Math.max(1, track.intrinsics.width)) * 36.0).toFixed(1)}{' '}
+                  mm
+                </span>
+              </div>
+              <input
+                type="range"
+                min={18}
+                max={90}
+                step={0.5}
+                value={(track.intrinsics.fx / Math.max(1, track.intrinsics.width)) * 36.0}
+                onChange={(e) => setFocalLengthMmEq(parseFloat(e.target.value))}
+                className="w-full h-1.5"
+              />
+              <div className="grid grid-cols-4 gap-1 pt-0.5">
+                {[
+                  { label: '24mm', mm: 24 },
+                  { label: '28mm', mm: 28 },
+                  { label: '35mm', mm: 35 },
+                  { label: '70mm', mm: 70 },
+                ].map((preset) => (
+                  <button
+                    key={preset.mm}
+                    onClick={() => {
+                      pushUndoSnapshot();
+                      setFocalLengthMmEq(preset.mm);
+                    }}
+                    className="py-0.5 rounded bg-[#14171d] border border-border hover:bg-slate-700 text-[10px] text-slate-300 font-mono"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
             </div>
           )}

@@ -185,7 +185,7 @@ export const LotInspector: React.FC = () => {
             <label className="block space-y-1">
               <span className="text-slate-300">3D Surface Fit</span>
               <select
-                value={selectedLot.style.surfaceMode ?? 'slope_plane'}
+                value={selectedLot.style.surfaceMode ?? 'raw_dem'}
                 onChange={(e) =>
                   updateLotStyle(selectedLot.id, {
                     surfaceMode: e.target.value as 'slope_plane' | 'raw_dem',
@@ -193,8 +193,8 @@ export const LotInspector: React.FC = () => {
                 }
                 className="w-full bg-surface border border-border rounded px-2 py-1.5 text-slate-100"
               >
-                <option value="slope_plane">Smooth 3D Slope Plane (Clean Flush Edges)</option>
-                <option value="raw_dem">Raw 3D DEM Terrain Drape (Multi-Ridge)</option>
+                <option value="raw_dem">3D DEM Terrain Drape (Ridge-Occluded — Default)</option>
+                <option value="slope_plane">Flat 3D Slope Plane (No Occlusion)</option>
               </select>
             </label>
           </div>
