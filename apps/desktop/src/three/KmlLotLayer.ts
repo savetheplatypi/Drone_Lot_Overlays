@@ -136,6 +136,8 @@ export class KmlLotLayer {
     {
       fillMesh: THREE.Mesh;
       fillMat: THREE.MeshBasicMaterial;
+      borderOccluderMesh: THREE.Mesh | null;
+      borderOccluderMat: THREE.MeshBasicMaterial | null;
       borderLine: Line2;
       borderMat: LineMaterial;
       totalBorderSegments: number;
@@ -144,6 +146,7 @@ export class KmlLotLayer {
 
   public dispose(): void {
     for (const entry of this.lotMeshes.values()) {
+      entry.borderOccluderMat?.dispose();
       entry.fillMesh.geometry.dispose();
       entry.fillMat.dispose();
       entry.borderLine.geometry.dispose();
@@ -226,8 +229,31 @@ export class KmlLotLayer {
       // Top lot in timeline (index 0) renders FIRST and claims stencil=1 so it always wins on top
       fillMesh.renderOrder = 10 + lotIdx;
 
+      // Pass 3 (post-fill border depth occluder, renderOrder = 30):
+      // Runs strictly AFTER all lot fills (10..29) and BEFORE borders (40+), sitting -0.25m below
+      // the fill surface (0.90m below foreground borders). Keeps all foreground borders 100% solid
+      // while IMMEDIATELY clipping any far-backside property line the instant it tucks behind a
+      // convex mountain ridge crest (eliminating stray white spikes cutting inside the red fill!).
+      let borderOccluderMat: THREE.MeshBasicMaterial | null = null;
+      let borderOccluderMesh: THREE.Mesh | null = null;
+      if (useTerrainHoldout) {
+        borderOccluderMat = new THREE.MeshBasicMaterial({
+          colorWrite: false,
+          depthWrite: true,
+          depthTest: true,
+          transparent: true,
+          opacity: 1,
+          side: THREE.DoubleSide,
+          polygonOffset: true,
+          polygonOffsetFactor: 2,
+          polygonOffsetUnits: 2,
+        });
+        borderOccluderMesh = new THREE.Mesh(fillGeom, borderOccluderMat);
+        borderOccluderMesh.position.set(0, 0, -0.25);
+        borderOccluderMesh.renderOrder = 30;
+      }
+
       // Closed 3D border subdivided identically to the fill mesh so it hugs every curved ridge crest
-      // Tested ONLY against the -3.5m TerrainMeshLayer occluder (never clipped by its own fill!)
       const borderCoords: number[] = [pts[0][0], pts[0][1], pts[0][2] + borderLift];
       for (let i = 0; i < pts.length; i++) {
         const nextPt = pts[(i + 1) % pts.length];
@@ -267,12 +293,15 @@ export class KmlLotLayer {
       const wrapper = new THREE.Group();
       wrapper.name = lot.id;
       wrapper.add(fillMesh);
+      if (borderOccluderMesh) wrapper.add(borderOccluderMesh);
       wrapper.add(borderLine);
       this.group.add(wrapper);
 
       this.lotMeshes.set(lot.id, {
         fillMesh,
         fillMat,
+        borderOccluderMesh,
+        borderOccluderMat,
         borderLine,
         borderMat,
         totalBorderSegments,
@@ -308,6 +337,9 @@ export class KmlLotLayer {
       const visible = lot.visible && factor > 0.001;
       entry.fillMesh.visible = visible;
       entry.borderLine.visible = visible;
+      if (entry.borderOccluderMesh) {
+        entry.borderOccluderMesh.visible = false;
+      }
 
       if (!visible) continue;
 
@@ -327,6 +359,10 @@ export class KmlLotLayer {
         entry.fillMat.opacity = lot.style.fillOpacity * factor;
         entry.borderMat.opacity = lot.style.strokeOpacity * factor;
         entry.borderLine.geometry.instanceCount = entry.totalBorderSegments;
+      }
+
+      if (entry.borderOccluderMesh) {
+        entry.borderOccluderMesh.visible = entry.fillMat.opacity > 0.005;
       }
     }
   }
