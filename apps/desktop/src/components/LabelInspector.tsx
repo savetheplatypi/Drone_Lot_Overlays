@@ -96,7 +96,7 @@ export const LabelInspector: React.FC = () => {
         inFrame: trimStartFrame,
         outFrame: trimEndFrame,
         preset: mode === 'callout_underline' ? 'underline_reveal' : 'fade',
-        transitionFrames: 30,
+        transitionFrames: Math.max(24, Math.round(project.sourceVideo?.fps ?? 30)),
       },
     };
     addLabel(newLabel);
@@ -268,6 +268,34 @@ export const LabelInspector: React.FC = () => {
                 <option value="none">Static Cut</option>
               </select>
             </label>
+          </div>
+
+          {/* Transition Duration (Frames & Seconds) */}
+          <div className="space-y-1">
+            <div className="flex justify-between">
+              <span className="text-slate-300">Animation Duration</span>
+              <span className="font-mono text-slate-400">
+                {selectedLabel.animation.transitionFrames}f (
+                {(
+                  selectedLabel.animation.transitionFrames /
+                  (project.sourceVideo?.fps ?? 30)
+                ).toFixed(2)}
+                s)
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={180}
+              step={2}
+              value={selectedLabel.animation.transitionFrames}
+              onChange={(e) =>
+                updateLabelAnimation(selectedLabel.id, {
+                  transitionFrames: parseInt(e.target.value, 10),
+                })
+              }
+              className="w-full h-1.5"
+            />
           </div>
 
           {/* Colors */}

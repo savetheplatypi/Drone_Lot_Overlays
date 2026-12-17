@@ -226,14 +226,19 @@ export const LotInspector: React.FC = () => {
               <div className="flex justify-between">
                 <span className="text-slate-300">Transition Frames</span>
                 <span className="font-mono text-slate-400">
-                  {selectedLot.animation.transitionFrames}f
+                  {selectedLot.animation.transitionFrames}f (
+                  {(
+                    selectedLot.animation.transitionFrames /
+                    (project.sourceVideo?.fps ?? 30)
+                  ).toFixed(2)}
+                  s)
                 </span>
               </div>
               <input
                 type="range"
                 min={0}
-                max={120}
-                step={1}
+                max={180}
+                step={2}
                 value={selectedLot.animation.transitionFrames}
                 onChange={(e) =>
                   updateLotAnimation(selectedLot.id, {
