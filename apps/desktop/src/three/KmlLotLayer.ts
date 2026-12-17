@@ -21,69 +21,52 @@ export function computeAnimationFactor(
 }
 
 /**
- * Recursively subdivides a 2D (E, N) triangle until every edge is <= maxEdgeMeters,
- * then drapes every interior & perimeter vertex directly onto the exact shared 3D DEM surface.
+ * Watertight uniform 1-to-4 triangle subdivision draped onto the shared 3D DEM surface.
  *
- * Guarantees:
- * - Zero long chord triangles poking outside the white border across curved ridges
- * - Exact conformity to the cyan 3D topo contour surface
- * - Clean ridge occlusion against the invisible TerrainMeshLayer depth holdout
+ * Because every triangle in the lot is subdivided identically on all 3 edges (`levels` times),
+ * every shared edge produces identical midpoint vertices on both neighboring triangles —
+ * making T-junction cracks/slits mathematically impossible even at close-up treetop altitudes.
  */
-function appendSubdividedTerrainTriangle(
+function appendUniformTerrainTriangle(
   outPositions: number[],
   a: [number, number, number],
   b: [number, number, number],
   c: [number, number, number],
   grid: TerrainHeightGrid | null,
   liftMeters: number,
-  maxEdgeMeters = 10.0,
-  depth = 0
+  levels: number
 ): void {
-  const dab = Math.hypot(a[0] - b[0], a[1] - b[1]);
-  const dbc = Math.hypot(b[0] - c[0], b[1] - c[1]);
-  const dca = Math.hypot(c[0] - a[0], c[1] - a[1]);
-  const longest = Math.max(dab, dbc, dca);
-
-  if (longest > maxEdgeMeters && depth < 5 && grid) {
-    // Split longest edge cleanly so subdivided triangles stay well-shaped
-    if (dab >= dbc && dab >= dca) {
-      const mx = (a[0] + b[0]) * 0.5;
-      const my = (a[1] + b[1]) * 0.5;
-      const mz = sampleTerrainGridZ(grid, mx, my, (a[2] + b[2]) * 0.5);
-      const m: [number, number, number] = [mx, my, mz];
-      appendSubdividedTerrainTriangle(outPositions, a, m, c, grid, liftMeters, maxEdgeMeters, depth + 1);
-      appendSubdividedTerrainTriangle(outPositions, m, b, c, grid, liftMeters, maxEdgeMeters, depth + 1);
-      return;
-    }
-    if (dbc >= dab && dbc >= dca) {
-      const mx = (b[0] + c[0]) * 0.5;
-      const my = (b[1] + c[1]) * 0.5;
-      const mz = sampleTerrainGridZ(grid, mx, my, (b[2] + c[2]) * 0.5);
-      const m: [number, number, number] = [mx, my, mz];
-      appendSubdividedTerrainTriangle(outPositions, b, m, a, grid, liftMeters, maxEdgeMeters, depth + 1);
-      appendSubdividedTerrainTriangle(outPositions, m, c, a, grid, liftMeters, maxEdgeMeters, depth + 1);
-      return;
-    }
-    const mx = (c[0] + a[0]) * 0.5;
-    const my = (c[1] + a[1]) * 0.5;
-    const mz = sampleTerrainGridZ(grid, mx, my, (c[2] + a[2]) * 0.5);
-    const m: [number, number, number] = [mx, my, mz];
-    appendSubdividedTerrainTriangle(outPositions, c, m, b, grid, liftMeters, maxEdgeMeters, depth + 1);
-    appendSubdividedTerrainTriangle(outPositions, m, a, b, grid, liftMeters, maxEdgeMeters, depth + 1);
+  if (levels <= 0 || !grid) {
+    outPositions.push(
+      a[0],
+      a[1],
+      a[2] + liftMeters,
+      b[0],
+      b[1],
+      b[2] + liftMeters,
+      c[0],
+      c[1],
+      c[2] + liftMeters
+    );
     return;
   }
 
-  outPositions.push(
-    a[0],
-    a[1],
-    a[2] + liftMeters,
-    b[0],
-    b[1],
-    b[2] + liftMeters,
-    c[0],
-    c[1],
-    c[2] + liftMeters
-  );
+  const mid = (p: [number, number, number], q: [number, number, number]): [number, number, number] => {
+    const mx = (p[0] + q[0]) * 0.5;
+    const my = (p[1] + q[1]) * 0.5;
+    const mz = sampleTerrainGridZ(grid, mx, my, (p[2] + q[2]) * 0.5);
+    return [mx, my, mz];
+  };
+
+  const ab = mid(a, b);
+  const bc = mid(b, c);
+  const ca = mid(c, a);
+
+  const next = levels - 1;
+  appendUniformTerrainTriangle(outPositions, a, ab, ca, grid, liftMeters, next);
+  appendUniformTerrainTriangle(outPositions, ab, b, bc, grid, liftMeters, next);
+  appendUniformTerrainTriangle(outPositions, ca, bc, c, grid, liftMeters, next);
+  appendUniformTerrainTriangle(outPositions, ab, bc, ca, grid, liftMeters, next);
 }
 
 export function projectVerticesToBestFitSlopePlane(
@@ -174,20 +157,20 @@ export class KmlLotLayer {
       const contour2d = pts.map(([e, n]) => new THREE.Vector2(e, n));
       const faces = THREE.ShapeUtils.triangulateShape(contour2d, []);
 
-      const fillLift = useTerrainHoldout ? 1.0 : 0.0;
-      const borderLift = useTerrainHoldout ? 1.45 : 0.15;
+      const fillLift = 0.0;
+      const borderLift = 0.45;
+      const subLevels = useTerrainHoldout ? 2 : 0;
 
       const positions: number[] = [];
       for (const [a, b, c] of faces) {
-        appendSubdividedTerrainTriangle(
+        appendUniformTerrainTriangle(
           positions,
           pts[a],
           pts[b],
           pts[c],
           useTerrainHoldout ? terrainGrid : null,
           fillLift,
-          10.0,
-          0
+          subLevels
         );
       }
 
