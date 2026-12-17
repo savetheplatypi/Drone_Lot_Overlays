@@ -127,6 +127,7 @@ export interface AppState {
   // Labels
   selectLabel: (id: string | null) => void;
   addLabel: (label: AnimatedLabel) => void;
+  duplicateLabel: (id: string) => void;
   updateLabel: (id: string, patch: Partial<AnimatedLabel>) => void;
   updateLabelAnimation: (id: string, patch: Partial<AnimatedLabel['animation']>) => void;
   removeLabel: (id: string) => void;
@@ -303,15 +304,55 @@ export const useProjectStore = create<AppState>((set) => ({
 
   selectLabel: (id) => set({ selectedLabelId: id }),
   addLabel: (label) =>
-    set((s) => ({
-      undoStack: [...s.undoStack.slice(-39), s.project],
-      redoStack: [],
-      selectedLabelId: label.id,
-      project: {
-        ...s.project,
-        labels: [...s.project.labels, label],
-      },
-    })),
+    set((s) => {
+      const nextOrder = getUnifiedTimelineOrder(s.project);
+      nextOrder.unshift(`label:${label.id}`);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        selectedLabelId: label.id,
+        project: {
+          ...s.project,
+          labels: [...s.project.labels, label],
+          timelineOrder: nextOrder,
+        },
+      };
+    }),
+  duplicateLabel: (id) =>
+    set((s) => {
+      const idx = s.project.labels.findIndex((lb) => lb.id === id);
+      if (idx < 0) return s;
+      const orig = s.project.labels[idx];
+      const newId = `lbl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const copy: AnimatedLabel = {
+        ...orig,
+        id: newId,
+        anchorEnu: [...orig.anchorEnu] as [number, number, number],
+        offsetEnu: [...orig.offsetEnu] as [number, number, number],
+        animation: { ...orig.animation },
+      };
+      const nextLabels = [...s.project.labels];
+      nextLabels.splice(idx + 1, 0, copy);
+
+      const nextOrder = getUnifiedTimelineOrder(s.project);
+      const origOrderIdx = nextOrder.indexOf(`label:${orig.id}`);
+      if (origOrderIdx >= 0) {
+        nextOrder.splice(origOrderIdx + 1, 0, `label:${newId}`);
+      } else {
+        nextOrder.unshift(`label:${newId}`);
+      }
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        selectedLabelId: newId,
+        project: {
+          ...s.project,
+          labels: nextLabels,
+          timelineOrder: nextOrder,
+        },
+      };
+    }),
   updateLabel: (id, patch) =>
     set((s) => ({
       project: {

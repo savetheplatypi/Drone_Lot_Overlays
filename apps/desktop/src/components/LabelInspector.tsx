@@ -1,6 +1,6 @@
 import React from 'react';
 import * as THREE from 'three';
-import { Compass, Plus, Trash2, Type, Upload } from 'lucide-react';
+import { Compass, Copy, Plus, Trash2, Type, Upload } from 'lucide-react';
 import type {
   AnimatedLabel,
   LabelAnimationPreset,
@@ -49,6 +49,7 @@ export const LabelInspector: React.FC = () => {
     availableFonts,
     selectLabel,
     addLabel,
+    duplicateLabel,
     updateLabel,
     updateLabelAnimation,
     removeLabel,
@@ -170,15 +171,28 @@ export const LabelInspector: React.FC = () => {
                   </span>
                 </div>
               </div>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  removeLabel(lb.id);
-                }}
-                className="p-1 text-slate-500 hover:text-red-400"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    duplicateLabel(lb.id);
+                  }}
+                  title="Duplicate label (keeps exact font, scale, rotation, location & animation)"
+                  className="p-1 text-slate-400 hover:text-indigo-300"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeLabel(lb.id);
+                  }}
+                  title="Delete label"
+                  className="p-1 text-slate-500 hover:text-red-400"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           ))
         )}
