@@ -1,4 +1,4 @@
-"""Builds the standalone Windows sidecar executable (lot-engine.exe) using PyInstaller."""
+"""Builds the standalone sidecar executable (lot-engine.exe on Windows, lot-engine on macOS) using PyInstaller."""
 
 from __future__ import annotations
 
@@ -36,9 +36,17 @@ def main() -> None:
         "--hidden-import",
         "uvicorn.protocols.http.auto",
         "--hidden-import",
+        "uvicorn.protocols.websockets.auto",
+        "--hidden-import",
         "uvicorn.lifespan.on",
+        "--hidden-import",
+        "scipy.interpolate",
+        "--hidden-import",
+        "scipy.optimize",
         "--collect-all",
         "pycolmap",
+        "--collect-all",
+        "egm96",
         str(engine_dir / "src" / "lot_engine" / "cli.py"),
     ]
     print("Running:", " ".join(cmd))

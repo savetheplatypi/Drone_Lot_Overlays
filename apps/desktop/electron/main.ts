@@ -12,9 +12,10 @@ let mainWindow: BrowserWindow | null = null;
 let engineProc: ChildProcess | null = null;
 
 function resolveSidecarCommand(): { cmd: string; args: string[]; cwd: string } | null {
-  // Packaged Windows .exe sidecar inside resources/engine/lot-engine.exe
+  // Packaged sidecar inside resources/engine/lot-engine(.exe on Windows, lot-engine on macOS)
   if (app.isPackaged) {
-    const exePath = path.join(process.resourcesPath, 'engine', 'lot-engine.exe');
+    const binName = process.platform === 'win32' ? 'lot-engine.exe' : 'lot-engine';
+    const exePath = path.join(process.resourcesPath, 'engine', binName);
     if (fs.existsSync(exePath)) {
       return {
         cmd: exePath,
@@ -55,7 +56,8 @@ function startEngineSidecar(): void {
 
   const env = { ...process.env };
   if (app.isPackaged) {
-    const bundledFf = path.join(process.resourcesPath, 'ffmpeg', 'ffmpeg.exe');
+    const ffName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+    const bundledFf = path.join(process.resourcesPath, 'ffmpeg', ffName);
     if (fs.existsSync(bundledFf)) {
       env.LOT_FFMPEG_PATH = bundledFf;
     }

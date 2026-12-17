@@ -36,13 +36,19 @@ def find_ffmpeg_binary() -> str:
     if env_path and os.path.isfile(env_path):
         return env_path
 
-    # Bundled next to packaged app/engine
+    # Bundled next to packaged app/engine (safe against shallow PyInstaller _internal paths)
     here = Path(__file__).resolve()
-    for candidate in [
-        here.parents[3] / "bin" / "ffmpeg.exe",
-        here.parents[4] / "resources" / "ffmpeg" / "ffmpeg.exe",
-        here.parents[4] / "apps" / "desktop" / "resources" / "ffmpeg" / "ffmpeg.exe",
-    ]:
+    ff_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    candidates: list[Path] = []
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "ffmpeg" / ff_name)
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "bin" / ff_name)
+        candidates.append(here.parents[3] / "ffmpeg" / ff_name)
+    if len(here.parents) > 4:
+        candidates.append(here.parents[4] / "resources" / "ffmpeg" / ff_name)
+        candidates.append(here.parents[4] / "apps" / "desktop" / "resources" / "ffmpeg" / ff_name)
+    for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
 

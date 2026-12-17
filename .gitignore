@@ -10,8 +10,16 @@ engine/__pycache__/
 apps/desktop/dist/
 apps/desktop/dist-electron/
 apps/desktop/release/
+apps/desktop/resources/engine/
+apps/desktop/resources/ffmpeg/
+engine/dist/
+engine/build/
 dist/
 build/
+!apps/desktop/build/
+!apps/desktop/build/icon.png
+!apps/desktop/build/icon.ico
+*.spec
 *.spec.bak
 
 # Local caches & temporary tracking workspaces
