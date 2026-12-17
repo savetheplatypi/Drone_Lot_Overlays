@@ -531,8 +531,33 @@ def auto_calibrate_telemetry_multiframe(
         errs.extend([dE * 0.4, dN * 0.4, dU * 0.25, dYaw * 2.0, dPitch * 2.0, dRoll * 4.0])
         return np.array(errs, dtype=np.float64)
 
-    lb = np.array([-35.0, -35.0, -45.0, -10.0, -7.0, -3.5], dtype=np.float64)
-    ub = np.array([35.0, 35.0, 45.0, 10.0, 7.0, 3.5], dtype=np.float64)
+    # Filter out spurious pine-forest SIFT mismatches before optimizing:
+    # DJI GPS + 3-axis gimbal is already accurate within ~5-8% of frame width (~200px at 4K).
+    initial_res = residuals(np.zeros(6, dtype=np.float64))[: len(obs_data) * 2].reshape(-1, 2)
+    initial_dists = np.linalg.norm(initial_res, axis=1)
+    max_init_px = intr.width * 0.06  # ~230px at 4K
+    inlier_indices = [i for i, d in enumerate(initial_dists) if d <= max_init_px]
+    inlier_frames = {all_visual_matches[i].frame_index for i in inlier_indices}
+
+    if len(inlier_indices) < 5 or len(inlier_frames) < 2:
+        # Not enough multi-frame visual consensus (e.g., seasonal pine forest differences):
+        # Keep rock-solid 3-axis gimbal DJI telemetry untouched so we never pull the lot off-target!
+        return MultiFrameCalibrationResult(
+            poses=base_poses,
+            landmarks=[all_visual_matches[i] for i in inlier_indices][:6],
+            pos_offset_enu=(0.0, 0.0, 0.0),
+            ypr_offset_deg=(0.0, 0.0, 0.0),
+            reprojection_error_px=0.0,
+            visual_match_count=len(inlier_indices),
+            sampled_frames=sample_frames,
+        )
+
+    obs_data = [obs_data[i] for i in inlier_indices]
+    kept_matches = [all_visual_matches[i] for i in inlier_indices]
+
+    # Tight physical bounds: GPS/barometer offset (<=20m horiz, <=30m alt), compass/gimbal (<=5 deg)
+    lb = np.array([-20.0, -20.0, -30.0, -5.0, -4.0, -2.5], dtype=np.float64)
+    ub = np.array([20.0, 20.0, 30.0, 5.0, 4.0, 2.5], dtype=np.float64)
 
     res = least_squares(
         residuals,
@@ -540,13 +565,25 @@ def auto_calibrate_telemetry_multiframe(
         bounds=(lb, ub),
         method="trf",
         loss="soft_l1",
-        f_scale=15.0,
+        f_scale=12.0,
         max_nfev=300,
     )
     dE, dN, dU, dYaw, dPitch, dRoll = [float(v) for v in res.x]
 
     pixel_res = residuals(res.x)[: len(obs_data) * 2].reshape(-1, 2)
     rmse_px = float(np.sqrt(np.mean(np.sum(pixel_res * pixel_res, axis=1))))
+
+    # Final quality gate: only apply refinement if multi-frame inlier RMSE is genuinely tight (< 55px at 4K)
+    if rmse_px > intr.width * 0.015:
+        return MultiFrameCalibrationResult(
+            poses=base_poses,
+            landmarks=kept_matches[:6],
+            pos_offset_enu=(0.0, 0.0, 0.0),
+            ypr_offset_deg=(0.0, 0.0, 0.0),
+            reprojection_error_px=0.0,
+            visual_match_count=0,
+            sampled_frames=sample_frames,
+        )
 
     calibrated_poses = build_telemetry_camera_poses(
         telemetry,
@@ -559,10 +596,10 @@ def auto_calibrate_telemetry_multiframe(
 
     return MultiFrameCalibrationResult(
         poses=calibrated_poses,
-        landmarks=all_visual_matches[:8],
+        landmarks=kept_matches[:8],
         pos_offset_enu=(round(dE, 2), round(dN, 2), round(dU, 2)),
         ypr_offset_deg=(round(dYaw, 2), round(dPitch, 2), round(dRoll, 2)),
         reprojection_error_px=round(rmse_px, 2),
-        visual_match_count=len(all_visual_matches),
+        visual_match_count=len(kept_matches),
         sampled_frames=sample_frames,
     )
