@@ -906,26 +906,50 @@ def auto_calibrate_telemetry_multiframe(
 
     raw_zncc = _eval_zncc_avg([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], macro_frames)
 
-    # Step A: Global coarse grid search over (dYaw in [-8,+8], dPitch in [-6,+6])
-    # Runs in ~1.2 seconds using vectorized 1.5ms Z-buffer renders — zero local minima!
-    _report(0.32, f"Searching 3D compass & pitch alignment across {len(macro_frames)} angles...")
-    best_coarse = (raw_zncc, 0.0, 0.0)
-    for dy in (-7.0, -5.0, -3.0, -1.5, 0.0, 1.5, 3.0, 5.0, 7.0):
-        for dp in (-5.0, -3.0, -1.5, 0.0, 1.5, 3.0, 5.0):
-            sc = _eval_zncc_avg([0.0, 0.0, 0.0, dy, dp, 0.0, 1.0], macro_frames)
-            if sc > best_coarse[0]:
-                best_coarse = (sc, dy, dp)
+    # Detect steep straight-down (nadir) shots: on nadir shots (pitch < -65°), dYaw spins the
+    # image in-plane while horizontal GPS/satellite shift (dE, dN) is the primary translation!
+    median_pitch_deg = float(np.median([float(np.interp(fi, f_arr, pitches_deg)) for fi, _, _ in macro_frames]))
+    is_nadir_shot = median_pitch_deg < -65.0
 
-    # Fine 0.75 deg polish around global coarse peak
-    c_dy, c_dp = best_coarse[1], best_coarse[2]
-    for dy in (c_dy - 1.5, c_dy - 0.75, c_dy, c_dy + 0.75, c_dy + 1.5):
-        for dp in (c_dp - 1.5, c_dp - 0.75, c_dp, c_dp + 0.75, c_dp + 1.5):
-            sc = _eval_zncc_avg([0.0, 0.0, 0.0, dy, dp, 0.0, 1.0], macro_frames)
-            if sc > best_coarse[0]:
-                best_coarse = (sc, dy, dp)
+    # Step A: Global coarse grid search — runs in ~1.2s using vectorized 1.5ms Z-buffer renders!
+    if is_nadir_shot:
+        _report(0.32, f"Searching 3D nadir position & compass alignment across {len(macro_frames)} angles...")
+        best_nadir = (raw_zncc, 0.0, 0.0, 0.0)
+        # First sweep horizontal (dE, dN) offset in [-18, +18]m with small yaw steps
+        for de in (-18.0, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0):
+            for dn in (-18.0, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0):
+                sc = _eval_zncc_avg([de, dn, 0.0, 0.0, 0.0, 0.0, 1.0], macro_frames)
+                if sc > best_nadir[0]:
+                    best_nadir = (sc, de, dn, 0.0)
+        c_de, c_dn = best_nadir[1], best_nadir[2]
+        # Polish (dE, dN) at 3m resolution + compass dYaw in [-8, +8] deg
+        for dy in (-7.5, -5.0, -2.5, 0.0, 2.5, 5.0, 7.5):
+            for de in (c_de - 3.0, c_de, c_de + 3.0):
+                for dn in (c_dn - 3.0, c_dn, c_dn + 3.0):
+                    sc = _eval_zncc_avg([de, dn, 0.0, dy, 0.0, 0.0, 1.0], macro_frames)
+                    if sc > best_nadir[0]:
+                        best_nadir = (sc, de, dn, dy)
+        cur_params = np.array([best_nadir[1], best_nadir[2], 0.0, best_nadir[3], 0.0, 0.0, 1.0], dtype=np.float64)
+        best_zncc = best_nadir[0]
+    else:
+        _report(0.32, f"Searching 3D compass & pitch alignment across {len(macro_frames)} angles...")
+        best_coarse = (raw_zncc, 0.0, 0.0)
+        for dy in (-7.0, -5.0, -3.0, -1.5, 0.0, 1.5, 3.0, 5.0, 7.0):
+            for dp in (-5.0, -3.0, -1.5, 0.0, 1.5, 3.0, 5.0):
+                sc = _eval_zncc_avg([0.0, 0.0, 0.0, dy, dp, 0.0, 1.0], macro_frames)
+                if sc > best_coarse[0]:
+                    best_coarse = (sc, dy, dp)
 
-    cur_params = np.array([0.0, 0.0, 0.0, best_coarse[1], best_coarse[2], 0.0, 1.0], dtype=np.float64)
-    best_zncc = best_coarse[0]
+        # Fine 0.75 deg polish around global coarse peak
+        c_dy, c_dp = best_coarse[1], best_coarse[2]
+        for dy in (c_dy - 1.5, c_dy - 0.75, c_dy, c_dy + 0.75, c_dy + 1.5):
+            for dp in (c_dp - 1.5, c_dp - 0.75, c_dp, c_dp + 0.75, c_dp + 1.5):
+                sc = _eval_zncc_avg([0.0, 0.0, 0.0, dy, dp, 0.0, 1.0], macro_frames)
+                if sc > best_coarse[0]:
+                    best_coarse = (sc, dy, dp)
+
+        cur_params = np.array([0.0, 0.0, 0.0, best_coarse[1], best_coarse[2], 0.0, 1.0], dtype=np.float64)
+        best_zncc = best_coarse[0]
 
     # Step B: Adaptive expansion — if Pass 1 ZNCC is modest (< 0.42), pull in Pass 2 (12 angles)
     # and if still modest (< 0.34), pull in Pass 3 (up to max_frames angles) so we have broad parallax!

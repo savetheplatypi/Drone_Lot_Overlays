@@ -2,17 +2,33 @@ import { create } from 'zustand';
 import type {
   AnimatedLabel,
   CameraTrackData,
+  KmlBin,
   KmlPointFeature,
   LandmarkCorrespondence,
   LotFeature,
   LotProject,
   ManualNudge,
   MapProviderSettings,
+  ProjectClip,
   SourceVideoMeta,
   Wgs84Origin,
 } from '@shared/schema/project.schema';
 import type { TerrainHeightGrid } from '../three/TerrainMeshLayer';
 import { computeCameraFacingYawDeg } from '../utils/kmlLabels';
+import {
+  applyStyleTemplateToLotsAndLabels,
+  buildDefaultClipOverrides,
+  createEmptyClip,
+  ensureProjectBins,
+  extractBinStyleTemplate,
+  fileStemFromPath,
+  flushActiveIntoBins,
+  makeBinId,
+  materializeClipFromBin,
+  normalizePathKey,
+  UNASSIGNED_BIN_NAME,
+  type ClipRuntimeState,
+} from '../utils/projectBins';
 
 export interface LotStyleClipboard {
   style: LotFeature['style'];
@@ -53,7 +69,7 @@ const DEFAULT_NUDGE: ManualNudge = {
 
 function createEmptyProject(): LotProject {
   return {
-    version: '1.0',
+    version: '1.1',
     name: 'Untitled Lot Project',
     cameraMode: 'tracked_video',
     originWgs84: null,
@@ -63,7 +79,21 @@ function createEmptyProject(): LotProject {
     lots: [],
     labels: [],
     timelineOrder: [],
+    kmlBins: [],
+    activeBinId: null,
+    activeClipId: null,
     mapSettings: { ...DEFAULT_MAP_SETTINGS },
+  };
+}
+
+function defaultClipRuntime(): ClipRuntimeState {
+  return {
+    proxyVideoPath: null,
+    thumbnailUrl: null,
+    phase: 'idle',
+    progress: 0,
+    message: '',
+    error: null,
   };
 }
 
@@ -110,6 +140,8 @@ export interface AppState {
   undoStack: LotProject[];
   redoStack: LotProject[];
   projectFilePath: string | null;
+  hasUnsavedChanges: boolean;
+  cleanStateNonce: number;
   proxyVideoPath: string | null;
   proxyLoading: boolean;
   proxyProgress: number;
@@ -127,6 +159,10 @@ export interface AppState {
   selectedLotIds: string[];
   selectedLabelId: string | null;
   selectedLabelIds: string[];
+  /** Unified multi-selected timeline keys ("lot:<id>" | "label:<id>") for Shift/Ctrl/Ctrl+A + [ / ] batch trim */
+  selectedTimelineKeys: string[];
+  /** Multi-selected clip IDs in the Left Media Bin (for Batch Export, Move, or Remove) */
+  selectedClipIds: string[];
   /** Which timeline target I/O keyboard shortcuts trim: 'work_range' | 'lot' | 'label' */
   timelineFocus: 'work_range' | 'lot' | 'label';
   /** When set, the next click on the video viewport completes this satellite<->video landmark pair */
@@ -145,11 +181,58 @@ export interface AppState {
   copiedLabelStyle: LabelStyleClipboard | null;
   /** Shared 3D DEM heightfield grid for terrain depth occlusion & interior lot draping */
   terrainGrid: TerrainHeightGrid | null;
+  /** Per-bin cached 3D DEM heightfield grids so switching KML bins & batch export are instant */
+  terrainGridByBin: Record<string, TerrainHeightGrid>;
+  /** Non-serialized per-clip runtime state (proxies, thumbnails, queue phase & progress) */
+  clipRuntime: Record<string, ClipRuntimeState>;
 
   // Actions
   setProject: (proj: LotProject, filePath?: string | null) => void;
   resetProject: () => void;
+  getSnapshotForSave: () => LotProject;
+  markProjectSaved: () => void;
+  setHasUnsavedChanges: (dirty: boolean) => void;
   setProjectFilePath: (filePath: string | null) => void;
+
+  // Multi-KML Bins & Multi-Clip Management
+  createKmlBin: (opts: {
+    kmlPath: string;
+    origin: Wgs84Origin;
+    lots: LotFeature[];
+    points?: KmlPointFeature[];
+    autoLabels?: AnimatedLabel[];
+    inheritStyleFromBinId?: string | null;
+    absorbUnassigned?: boolean;
+  }) => { binId: string; movedClipIds: string[] };
+  ensureUnassignedBin: () => string;
+  addClipsToBin: (
+    binId: string,
+    videoPaths: string[],
+    activateFirst?: boolean
+  ) => { addedClips: ProjectClip[]; activatedClipId: string | null };
+  selectBin: (binId: string) => void;
+  selectClip: (binId: string, clipId: string) => void;
+  setSelectedClipIds: (ids: string[]) => void;
+  moveClipToBin: (
+    clipId: string,
+    fromBinId: string,
+    toBinId: string
+  ) => { moved: boolean; needsRetrack: boolean };
+  removeClip: (binId: string, clipId: string) => void;
+  removeClips: (clipIds: string[]) => void;
+  removeKmlBin: (binId: string) => void;
+  renameKmlBin: (binId: string, name: string) => void;
+  applyBinStylesToBin: (sourceBinId: string, targetBinId: string) => void;
+  setClipRuntime: (clipId: string, patch: Partial<ClipRuntimeState>) => void;
+  updateClipMetadata: (binId: string, clipId: string, meta: SourceVideoMeta) => void;
+  updateClipCameraTrack: (
+    binId: string,
+    clipId: string,
+    track: CameraTrackData,
+    jobId?: string | null,
+    originOverride?: Wgs84Origin | null
+  ) => void;
+  setTerrainGridForBin: (binId: string, grid: TerrainHeightGrid | null) => void;
   setTimelineFocus: (focus: 'work_range' | 'lot' | 'label') => void;
   setSourceVideo: (meta: SourceVideoMeta, proxyPath?: string | null) => void;
   setProxyVideoPath: (proxyPath: string | null) => void;
@@ -202,6 +285,14 @@ export interface AppState {
   moveTimelineItem: (key: string, direction: 'up' | 'down') => void;
   /** Reorder a timeline item directly to a target visible index (for drag-and-drop stacking) */
   reorderTimelineItem: (key: string, targetVisibleIndex: number) => void;
+  setSelectedTimelineKeys: (keys: string[]) => void;
+  selectAllTimelineTracks: () => number;
+  trimTimelineKeysInOut: (
+    keys: string[],
+    edge: 'in' | 'out',
+    frame: number,
+    maxFrame: number
+  ) => number;
 
   // Alignment & Nudge
   setPendingLandmark: (pt: PendingLandmarkPick | null) => void;
@@ -230,11 +321,13 @@ export interface AppState {
   addAvailableFont: (family: string) => void;
 }
 
-export const useProjectStore = create<AppState>((set) => ({
+export const useProjectStore = create<AppState>((set, get) => ({
   project: createEmptyProject(),
   undoStack: [],
   redoStack: [],
   projectFilePath: null,
+  hasUnsavedChanges: false,
+  cleanStateNonce: 0,
   proxyVideoPath: null,
   proxyLoading: false,
   proxyProgress: 0,
@@ -250,6 +343,8 @@ export const useProjectStore = create<AppState>((set) => ({
   selectedLotIds: [],
   selectedLabelId: null,
   selectedLabelIds: [],
+  selectedTimelineKeys: [],
+  selectedClipIds: [],
   timelineFocus: 'work_range',
   pendingLandmark: null,
   pinAutoSolveNonce: 0,
@@ -260,9 +355,12 @@ export const useProjectStore = create<AppState>((set) => ({
   kmlLotsBackup: [],
   copiedLabelStyle: null,
   terrainGrid: null,
+  terrainGridByBin: {},
+  clipRuntime: {},
 
-  setProject: (proj, filePath = null) =>
+  setProject: (rawProj, filePath = null) =>
     set((s) => {
+      const proj = ensureProjectBins(rawProj);
       const maxF = proj.sourceVideo ? Math.max(1, proj.sourceVideo.frameCount - 1) : 300;
       const restoredFrame = Math.max(0, Math.min(maxF, Math.round(proj.savedFrame ?? 0)));
       const restoredIn = Math.max(0, Math.min(maxF - 1, Math.round(proj.savedTrimStartFrame ?? 0)));
@@ -286,11 +384,36 @@ export const useProjectStore = create<AppState>((set) => ({
         : restoredFrame;
       const firstLotId = proj.lots[0]?.id ?? null;
       const firstLabelId = proj.labels[0]?.id ?? null;
+      const activeBin = (proj.kmlBins ?? []).find((b) => b.id === proj.activeBinId) ?? null;
+
+      // Seed initial clipRuntime statuses for all clips in the opened project
+      const nextRuntime: Record<string, ClipRuntimeState> = {};
+      for (const b of proj.kmlBins ?? []) {
+        for (const c of b.clips) {
+          const tracked = Boolean(c.cameraTrack && c.cameraTrack.frames.length > 0);
+          nextRuntime[c.id] = {
+            proxyVideoPath: null,
+            thumbnailUrl: null,
+            phase: tracked ? 'ready' : c.sourceVideo ? 'needs_track' : 'idle',
+            progress: tracked ? 1 : 0,
+            message: tracked ? 'Tracked' : '',
+            error: null,
+          };
+        }
+      }
+
       return {
         project: proj,
         undoStack: [],
         redoStack: [],
         projectFilePath: filePath,
+        hasUnsavedChanges: false,
+        cleanStateNonce: s.cleanStateNonce + 1,
+        proxyVideoPath: null,
+        proxyLoading: false,
+        proxyProgress: 0,
+        proxyMessage: '',
+        trackProgress: { active: false, progress: 0, message: '' },
         currentFrame: clampedFrame,
         seekNonce: s.seekNonce + 1,
         isPlaying: false,
@@ -304,6 +427,16 @@ export const useProjectStore = create<AppState>((set) => ({
         selectedLotIds: firstLotId ? [firstLotId] : [],
         selectedLabelId: firstLabelId,
         selectedLabelIds: firstLabelId ? [firstLabelId] : [],
+        selectedTimelineKeys: firstLabelId
+          ? [`label:${firstLabelId}`]
+          : firstLotId
+            ? [`lot:${firstLotId}`]
+            : [],
+        selectedClipIds: proj.activeClipId ? [proj.activeClipId] : [],
+        kmlLotsBackup: activeBin?.kmlLotsBackup ?? [],
+        terrainGrid: null,
+        terrainGridByBin: {},
+        clipRuntime: nextRuntime,
         timelineFocus: 'work_range',
       };
     }),
@@ -316,6 +449,8 @@ export const useProjectStore = create<AppState>((set) => ({
       undoStack: [],
       redoStack: [],
       projectFilePath: null,
+      hasUnsavedChanges: false,
+      cleanStateNonce: s.cleanStateNonce + 1,
       proxyVideoPath: null,
       proxyLoading: false,
       proxyProgress: 0,
@@ -331,14 +466,1043 @@ export const useProjectStore = create<AppState>((set) => ({
       selectedLotIds: [],
       selectedLabelId: null,
       selectedLabelIds: [],
+      selectedTimelineKeys: [],
+      selectedClipIds: [],
       timelineFocus: 'work_range',
       pendingLandmark: null,
       inspectorTab: 'align',
       trackProgress: { active: false, progress: 0, message: '' },
       kmlLotsBackup: [],
       terrainGrid: null,
+      terrainGridByBin: {},
+      clipRuntime: {},
     })),
+  getSnapshotForSave: () => {
+    const s = get();
+    const flushed = flushActiveIntoBins(s.project, {
+      currentFrame: s.currentFrame,
+      trimStartFrame: s.trimStartFrame,
+      trimEndFrame: s.trimEndFrame,
+      trimmedViewRange: s.trimmedViewRange,
+      kmlLotsBackup: s.kmlLotsBackup,
+    });
+    return {
+      ...flushed,
+      version: '1.1',
+      savedFrame: s.currentFrame,
+      savedTrimStartFrame: s.trimStartFrame,
+      savedTrimEndFrame: s.trimEndFrame,
+      savedTrimmedViewRange: s.trimmedViewRange,
+    };
+  },
+  markProjectSaved: () =>
+    set((s) => ({
+      hasUnsavedChanges: false,
+      cleanStateNonce: s.cleanStateNonce + 1,
+    })),
+  setHasUnsavedChanges: (dirty) => set({ hasUnsavedChanges: dirty }),
   setProjectFilePath: (filePath) => set({ projectFilePath: filePath }),
+
+  createKmlBin: ({
+    kmlPath,
+    origin,
+    lots,
+    points = [],
+    autoLabels = [],
+    inheritStyleFromBinId = null,
+    absorbUnassigned = false,
+  }) => {
+    const binId = makeBinId();
+    let movedClipIds: string[] = [];
+
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const existingBins = [...(flushed.kmlBins ?? [])];
+
+      // Optional cross-KML style inheritance from an existing KML bin
+      let finalLots = lots;
+      let finalLabels = autoLabels;
+      if (inheritStyleFromBinId) {
+        const srcBin = existingBins.find((b) => b.id === inheritStyleFromBinId);
+        if (srcBin) {
+          const tpl = extractBinStyleTemplate(srcBin);
+          const styled = applyStyleTemplateToLotsAndLabels(lots, autoLabels, tpl);
+          finalLots = styled.lots;
+          finalLabels = styled.labels;
+        }
+      }
+
+      // Optionally absorb clips from the temporary "Unassigned" bin (when user loaded video first, then KML)
+      let adoptedClips: ProjectClip[] = [];
+      let nextBins = existingBins;
+      if (absorbUnassigned) {
+        const unIdx = existingBins.findIndex(
+          (b) => b.kmlSourcePath === null && b.lots.length === 0
+        );
+        if (unIdx >= 0) {
+          const unBin = existingBins[unIdx];
+          adoptedClips = unBin.clips.map((c) => {
+            const maxF = c.sourceVideo ? Math.max(1, c.sourceVideo.frameCount - 1) : 300;
+            const defaults = buildDefaultClipOverrides(finalLots, finalLabels, maxF);
+            return {
+              ...c,
+              lotOverrides: defaults.lotOverrides,
+              labelOverrides: defaults.labelOverrides,
+              timelineOrder: [
+                ...finalLabels.map((lb) => `label:${lb.id}`),
+                ...finalLots.map((l) => `lot:${l.id}`),
+              ],
+            };
+          });
+          movedClipIds = adoptedClips.map((c) => c.id);
+          nextBins = existingBins.filter((_, i) => i !== unIdx);
+        }
+      }
+
+      const newBin: KmlBin = {
+        id: binId,
+        name: fileStemFromPath(kmlPath) || 'KML Lot Group',
+        kmlSourcePath: kmlPath,
+        originWgs84: origin,
+        lots: finalLots,
+        labels: finalLabels,
+        kmlPoints: points,
+        kmlLotsBackup: finalLots.map((l) => ({
+          ...l,
+          style: { ...l.style },
+          animation: { ...l.animation },
+        })),
+        clips: adoptedClips,
+      };
+      nextBins = [...nextBins, newBin];
+
+      const activeClip =
+        adoptedClips.find((c) => c.id === flushed.activeClipId) ?? adoptedClips[0] ?? null;
+      const mat = materializeClipFromBin(newBin, activeClip);
+      const firstVisLot = mat.lots.find((l) => l.visible) ?? mat.lots[0] ?? null;
+      const firstVisLabel = mat.labels.find((lb) => lb.visible !== false) ?? mat.labels[0] ?? null;
+      const activeRt = activeClip ? s.clipRuntime[activeClip.id] : undefined;
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        currentFrame: mat.savedFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: mat.trimmedViewRange,
+        proxyVideoPath: activeRt?.proxyVideoPath ?? null,
+        proxyLoading: activeRt?.phase === 'proxying',
+        proxyProgress: activeRt?.phase === 'proxying' ? activeRt.progress : 0,
+        proxyMessage: activeRt?.phase === 'proxying' ? activeRt.message : '',
+        trackProgress:
+          activeRt?.phase === 'tracking'
+            ? { active: true, progress: activeRt.progress, message: activeRt.message }
+            : { active: false, progress: 0, message: '' },
+        selectedLotId: firstVisLot?.id ?? null,
+        selectedLotIds: firstVisLot ? [firstVisLot.id] : [],
+        selectedLabelId: firstVisLabel?.id ?? null,
+        selectedLabelIds: firstVisLabel ? [firstVisLabel.id] : [],
+        kmlLotsBackup: mat.kmlLotsBackup,
+        terrainGrid: s.terrainGridByBin[binId] ?? null,
+        project: {
+          ...flushed,
+          version: '1.1',
+          kmlBins: nextBins,
+          activeBinId: binId,
+          activeClipId: activeClip?.id ?? null,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    });
+
+    return { binId, movedClipIds };
+  },
+
+  ensureUnassignedBin: () => {
+    const curr = get().project.kmlBins ?? [];
+    const existing = curr.find((b) => b.kmlSourcePath === null && b.lots.length === 0);
+    if (existing) return existing.id;
+
+    const binId = makeBinId();
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const newBin: KmlBin = {
+        id: binId,
+        name: UNASSIGNED_BIN_NAME,
+        kmlSourcePath: null,
+        originWgs84: null,
+        lots: [],
+        labels: [],
+        kmlPoints: [],
+        kmlLotsBackup: [],
+        clips: [],
+      };
+      return {
+        project: {
+          ...flushed,
+          version: '1.1',
+          kmlBins: [...(flushed.kmlBins ?? []), newBin],
+          activeBinId: flushed.activeBinId ?? binId,
+        },
+      };
+    });
+    return binId;
+  },
+
+  addClipsToBin: (binId, videoPaths, activateFirst = true) => {
+    const addedClips: ProjectClip[] = [];
+    let activatedClipId: string | null = null;
+
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = [...(flushed.kmlBins ?? [])];
+      const bIdx = bins.findIndex((b) => b.id === binId);
+      if (bIdx < 0) return s;
+
+      const bin = bins[bIdx];
+      const existingPathKeys = new Set(bin.clips.map((c) => normalizePathKey(c.videoPath)));
+      const newClips: ProjectClip[] = [];
+      let firstMatchedExistingId: string | null = null;
+
+      for (const vp of videoPaths) {
+        const key = normalizePathKey(vp);
+        if (existingPathKeys.has(key)) {
+          if (!firstMatchedExistingId) {
+            firstMatchedExistingId =
+              bin.clips.find((c) => normalizePathKey(c.videoPath) === key)?.id ?? null;
+          }
+          continue;
+        }
+        existingPathKeys.add(key);
+        const clip = createEmptyClip(vp);
+        const defaults = buildDefaultClipOverrides(bin.lots, bin.labels, 300);
+        clip.lotOverrides = defaults.lotOverrides;
+        clip.labelOverrides = defaults.labelOverrides;
+        clip.timelineOrder = [
+          ...bin.labels.map((lb) => `label:${lb.id}`),
+          ...bin.lots.map((l) => `lot:${l.id}`),
+        ];
+        newClips.push(clip);
+        addedClips.push(clip);
+      }
+
+      const updatedBin: KmlBin = {
+        ...bin,
+        clips: [...bin.clips, ...newClips],
+      };
+      bins[bIdx] = updatedBin;
+
+      const nextRuntime = { ...s.clipRuntime };
+      for (const c of newClips) {
+        nextRuntime[c.id] = {
+          ...defaultClipRuntime(),
+          phase: 'probing',
+          message: 'Queued...',
+        };
+      }
+
+      const shouldActivate =
+        activateFirst || !flushed.activeClipId || flushed.activeBinId !== binId;
+      const targetClipId = shouldActivate
+        ? newClips[0]?.id ?? firstMatchedExistingId ?? flushed.activeClipId ?? null
+        : flushed.activeClipId ?? null;
+      const targetBinId = shouldActivate ? binId : flushed.activeBinId ?? binId;
+      activatedClipId = targetClipId;
+
+      const activeBin = bins.find((b) => b.id === targetBinId) ?? updatedBin;
+      const activeClip = activeBin.clips.find((c) => c.id === targetClipId) ?? null;
+      const mat = materializeClipFromBin(activeBin, activeClip);
+      const activeRt = activeClip ? nextRuntime[activeClip.id] : undefined;
+      const switched =
+        targetBinId !== flushed.activeBinId || targetClipId !== flushed.activeClipId;
+
+      return {
+        undoStack: newClips.length > 0 ? [...s.undoStack.slice(-39), flushed] : s.undoStack,
+        redoStack: newClips.length > 0 ? [] : s.redoStack,
+        clipRuntime: nextRuntime,
+        currentFrame: switched ? mat.savedFrame : s.currentFrame,
+        seekNonce: switched ? s.seekNonce + 1 : s.seekNonce,
+        isPlaying: switched ? false : s.isPlaying,
+        trimStartFrame: switched ? mat.trimStartFrame : s.trimStartFrame,
+        trimEndFrame: switched ? mat.trimEndFrame : s.trimEndFrame,
+        trimmedViewRange: switched ? mat.trimmedViewRange : s.trimmedViewRange,
+        proxyVideoPath: switched ? (activeRt?.proxyVideoPath ?? null) : s.proxyVideoPath,
+        proxyLoading: switched ? activeRt?.phase === 'proxying' : s.proxyLoading,
+        proxyProgress: switched && activeRt?.phase === 'proxying' ? activeRt.progress : switched ? 0 : s.proxyProgress,
+        proxyMessage: switched && activeRt?.phase === 'proxying' ? activeRt.message : switched ? '' : s.proxyMessage,
+        trackProgress: switched
+          ? activeRt?.phase === 'tracking'
+            ? { active: true, progress: activeRt.progress, message: activeRt.message }
+            : { active: false, progress: 0, message: '' }
+          : s.trackProgress,
+        kmlLotsBackup: mat.kmlLotsBackup,
+        terrainGrid: s.terrainGridByBin[activeBin.id] ?? (switched ? null : s.terrainGrid),
+        project: {
+          ...flushed,
+          version: '1.1',
+          kmlBins: bins,
+          activeBinId: activeBin.id,
+          activeClipId: activeClip?.id ?? null,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    });
+
+    return { addedClips, activatedClipId };
+  },
+
+  selectBin: (binId) =>
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = flushed.kmlBins ?? [];
+      const targetBin = bins.find((b) => b.id === binId);
+      if (!targetBin) return s;
+      if (flushed.activeBinId === binId) return s;
+
+      const targetClip = targetBin.clips[0] ?? null;
+      const mat = materializeClipFromBin(targetBin, targetClip);
+      const rt = targetClip ? s.clipRuntime[targetClip.id] : undefined;
+      const firstLot = mat.lots.find((l) => l.visible) ?? mat.lots[0] ?? null;
+      const firstLabel = mat.labels.find((lb) => lb.visible !== false) ?? mat.labels[0] ?? null;
+
+      return {
+        currentFrame: mat.savedFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: mat.trimmedViewRange,
+        proxyVideoPath: rt?.proxyVideoPath ?? null,
+        proxyLoading: rt?.phase === 'proxying',
+        proxyProgress: rt?.phase === 'proxying' ? rt.progress : 0,
+        proxyMessage: rt?.phase === 'proxying' ? rt.message : '',
+        trackProgress:
+          rt?.phase === 'tracking'
+            ? { active: true, progress: rt.progress, message: rt.message }
+            : { active: false, progress: 0, message: '' },
+        selectedLotId: firstLot?.id ?? null,
+        selectedLotIds: firstLot ? [firstLot.id] : [],
+        selectedLabelId: firstLabel?.id ?? null,
+        selectedLabelIds: firstLabel ? [firstLabel.id] : [],
+        kmlLotsBackup: mat.kmlLotsBackup,
+        terrainGrid: s.terrainGridByBin[binId] ?? null,
+        pendingLandmark: null,
+        project: {
+          ...flushed,
+          activeBinId: binId,
+          activeClipId: targetClip?.id ?? null,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    }),
+
+  selectClip: (binId, clipId) =>
+    set((s) => {
+      if (s.project.activeBinId === binId && s.project.activeClipId === clipId) return s;
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = flushed.kmlBins ?? [];
+      const targetBin = bins.find((b) => b.id === binId);
+      const targetClip = targetBin?.clips.find((c) => c.id === clipId) ?? null;
+      if (!targetBin || !targetClip) return s;
+
+      const sameBin = flushed.activeBinId === binId;
+      const mat = materializeClipFromBin(targetBin, targetClip);
+      const rt = s.clipRuntime[clipId];
+      const keepLot =
+        sameBin && s.selectedLotId && mat.lots.some((l) => l.id === s.selectedLotId)
+          ? s.selectedLotId
+          : (mat.lots.find((l) => l.visible)?.id ?? mat.lots[0]?.id ?? null);
+      const keepLabel =
+        sameBin && s.selectedLabelId && mat.labels.some((lb) => lb.id === s.selectedLabelId)
+          ? s.selectedLabelId
+          : (mat.labels.find((lb) => lb.visible !== false)?.id ?? mat.labels[0]?.id ?? null);
+
+      return {
+        currentFrame: mat.savedFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: mat.trimmedViewRange,
+        proxyVideoPath: rt?.proxyVideoPath ?? null,
+        proxyLoading: rt?.phase === 'proxying',
+        proxyProgress: rt?.phase === 'proxying' ? rt.progress : 0,
+        proxyMessage: rt?.phase === 'proxying' ? rt.message : '',
+        trackProgress:
+          rt?.phase === 'tracking'
+            ? { active: true, progress: rt.progress, message: rt.message }
+            : { active: false, progress: 0, message: '' },
+        selectedLotId: keepLot,
+        selectedLotIds: keepLot ? [keepLot] : [],
+        selectedLabelId: keepLabel,
+        selectedLabelIds: keepLabel ? [keepLabel] : [],
+        selectedTimelineKeys: keepLabel
+          ? [`label:${keepLabel}`]
+          : keepLot
+            ? [`lot:${keepLot}`]
+            : [],
+        selectedClipIds: [clipId],
+        kmlLotsBackup: mat.kmlLotsBackup,
+        terrainGrid: sameBin ? s.terrainGrid : (s.terrainGridByBin[binId] ?? null),
+        pendingLandmark: null,
+        project: {
+          ...flushed,
+          activeBinId: binId,
+          activeClipId: clipId,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    }),
+
+  setSelectedClipIds: (ids) => set({ selectedClipIds: ids }),
+
+  moveClipToBin: (clipId, fromBinId, toBinId) => {
+    let moved = false;
+    let needsRetrack = false;
+    if (fromBinId === toBinId) return { moved: false, needsRetrack: false };
+
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = [...(flushed.kmlBins ?? [])];
+      const srcIdx = bins.findIndex((b) => b.id === fromBinId);
+      const dstIdx = bins.findIndex((b) => b.id === toBinId);
+      if (srcIdx < 0 || dstIdx < 0) return s;
+
+      const srcBin = bins[srcIdx];
+      const dstBin = bins[dstIdx];
+      const clip = srcBin.clips.find((c) => c.id === clipId);
+      if (!clip) return s;
+
+      const originChanged =
+        (srcBin.originWgs84?.lat ?? null) !== (dstBin.originWgs84?.lat ?? null) ||
+        (srcBin.originWgs84?.lon ?? null) !== (dstBin.originWgs84?.lon ?? null);
+      const maxF = clip.sourceVideo ? Math.max(1, clip.sourceVideo.frameCount - 1) : 300;
+      const defaults = buildDefaultClipOverrides(dstBin.lots, dstBin.labels, maxF);
+
+      const movedClip: ProjectClip = {
+        ...clip,
+        cameraTrack: originChanged ? null : clip.cameraTrack,
+        lotOverrides: defaults.lotOverrides,
+        labelOverrides: defaults.labelOverrides,
+        timelineOrder: [
+          ...dstBin.labels.map((lb) => `label:${lb.id}`),
+          ...dstBin.lots.map((l) => `lot:${l.id}`),
+        ],
+      };
+
+      bins[srcIdx] = { ...srcBin, clips: srcBin.clips.filter((c) => c.id !== clipId) };
+      bins[dstIdx] = { ...dstBin, clips: [...dstBin.clips, movedClip] };
+
+      // Clean up empty Unassigned bin automatically once its last clip is moved into a real KML bin
+      const cleanedBins = bins.filter(
+        (b) => !(b.id === fromBinId && b.kmlSourcePath === null && b.lots.length === 0 && b.clips.length === 0)
+      );
+
+      moved = true;
+      needsRetrack = originChanged || !movedClip.cameraTrack;
+
+      const wasActive = flushed.activeClipId === clipId;
+      const nextActiveBinId = wasActive ? toBinId : flushed.activeBinId;
+      const nextActiveClipId = wasActive ? clipId : flushed.activeClipId;
+      const activeBin = cleanedBins.find((b) => b.id === nextActiveBinId) ?? null;
+      const activeClip = activeBin?.clips.find((c) => c.id === nextActiveClipId) ?? null;
+      const mat = materializeClipFromBin(activeBin, activeClip);
+
+      const nextRuntime = { ...s.clipRuntime };
+      if (originChanged && nextRuntime[clipId]) {
+        nextRuntime[clipId] = {
+          ...nextRuntime[clipId],
+          phase: 'idle',
+          progress: 0,
+          message: 'Re-aligning to new KML...',
+        };
+      }
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        clipRuntime: nextRuntime,
+        isPlaying: wasActive ? false : s.isPlaying,
+        seekNonce: wasActive ? s.seekNonce + 1 : s.seekNonce,
+        kmlLotsBackup: mat.kmlLotsBackup,
+        terrainGrid: nextActiveBinId ? (s.terrainGridByBin[nextActiveBinId] ?? null) : null,
+        project: {
+          ...flushed,
+          kmlBins: cleanedBins,
+          activeBinId: nextActiveBinId,
+          activeClipId: nextActiveClipId,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    });
+
+    return { moved, needsRetrack };
+  },
+
+  removeClip: (binId, clipId) =>
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = [...(flushed.kmlBins ?? [])];
+      const bIdx = bins.findIndex((b) => b.id === binId);
+      if (bIdx < 0) return s;
+
+      const updatedClips = bins[bIdx].clips.filter((c) => c.id !== clipId);
+      bins[bIdx] = { ...bins[bIdx], clips: updatedClips };
+
+      const nextRuntime = { ...s.clipRuntime };
+      delete nextRuntime[clipId];
+      const nextSelectedClips = s.selectedClipIds.filter((id) => id !== clipId);
+
+      const wasActive = flushed.activeClipId === clipId;
+      if (!wasActive) {
+        return {
+          undoStack: [...s.undoStack.slice(-39), flushed],
+          redoStack: [],
+          clipRuntime: nextRuntime,
+          selectedClipIds: nextSelectedClips,
+          project: { ...flushed, kmlBins: bins },
+        };
+      }
+
+      // Select fallback clip in same bin, or first clip in any bin, or null
+      const fallbackClip = updatedClips[0] ?? null;
+      const activeBin = bins[bIdx];
+      const mat = materializeClipFromBin(activeBin, fallbackClip);
+      const rt = fallbackClip ? nextRuntime[fallbackClip.id] : undefined;
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        clipRuntime: nextRuntime,
+        selectedClipIds: fallbackClip ? [fallbackClip.id] : [],
+        currentFrame: mat.savedFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: mat.trimmedViewRange,
+        proxyVideoPath: rt?.proxyVideoPath ?? null,
+        proxyLoading: rt?.phase === 'proxying',
+        proxyProgress: rt?.phase === 'proxying' ? rt.progress : 0,
+        proxyMessage: rt?.phase === 'proxying' ? rt.message : '',
+        trackProgress:
+          rt?.phase === 'tracking'
+            ? { active: true, progress: rt.progress, message: rt.message }
+            : { active: false, progress: 0, message: '' },
+        project: {
+          ...flushed,
+          kmlBins: bins,
+          activeBinId: activeBin.id,
+          activeClipId: fallbackClip?.id ?? null,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    }),
+
+  removeClips: (clipIds) =>
+    set((s) => {
+      if (clipIds.length === 0) return s;
+      const removeSet = new Set(clipIds);
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = (flushed.kmlBins ?? []).map((b) => ({
+        ...b,
+        clips: b.clips.filter((c) => !removeSet.has(c.id)),
+      }));
+      const nextRuntime = { ...s.clipRuntime };
+      for (const id of removeSet) delete nextRuntime[id];
+
+      const wasActiveRemoved = Boolean(flushed.activeClipId && removeSet.has(flushed.activeClipId));
+      const nextSelected = s.selectedClipIds.filter((id) => !removeSet.has(id));
+
+      if (!wasActiveRemoved) {
+        return {
+          undoStack: [...s.undoStack.slice(-39), flushed],
+          redoStack: [],
+          clipRuntime: nextRuntime,
+          selectedClipIds: nextSelected.length > 0 ? nextSelected : flushed.activeClipId ? [flushed.activeClipId] : [],
+          project: { ...flushed, kmlBins: bins },
+        };
+      }
+
+      const activeBin =
+        bins.find((b) => b.id === flushed.activeBinId) ?? bins[0] ?? null;
+      const fallbackClip = activeBin?.clips[0] ?? null;
+      const mat = materializeClipFromBin(activeBin, fallbackClip);
+      const rt = fallbackClip ? nextRuntime[fallbackClip.id] : undefined;
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        clipRuntime: nextRuntime,
+        selectedClipIds: fallbackClip ? [fallbackClip.id] : [],
+        currentFrame: mat.savedFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: mat.trimmedViewRange,
+        proxyVideoPath: rt?.proxyVideoPath ?? null,
+        proxyLoading: rt?.phase === 'proxying',
+        proxyProgress: rt?.phase === 'proxying' ? rt.progress : 0,
+        proxyMessage: rt?.phase === 'proxying' ? rt.message : '',
+        trackProgress:
+          rt?.phase === 'tracking'
+            ? { active: true, progress: rt.progress, message: rt.message }
+            : { active: false, progress: 0, message: '' },
+        project: {
+          ...flushed,
+          kmlBins: bins,
+          activeBinId: activeBin?.id ?? null,
+          activeClipId: fallbackClip?.id ?? null,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    }),
+
+  removeKmlBin: (binId) =>
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = flushed.kmlBins ?? [];
+      const removed = bins.find((b) => b.id === binId);
+      if (!removed) return s;
+
+      const nextBins = bins.filter((b) => b.id !== binId);
+      const nextRuntime = { ...s.clipRuntime };
+      for (const c of removed.clips) delete nextRuntime[c.id];
+      const nextTerrains = { ...s.terrainGridByBin };
+      delete nextTerrains[binId];
+
+      const wasActive = flushed.activeBinId === binId;
+      if (!wasActive) {
+        return {
+          undoStack: [...s.undoStack.slice(-39), flushed],
+          redoStack: [],
+          clipRuntime: nextRuntime,
+          terrainGridByBin: nextTerrains,
+          project: { ...flushed, kmlBins: nextBins },
+        };
+      }
+
+      const nextBin = nextBins[0] ?? null;
+      const nextClip = nextBin?.clips[0] ?? null;
+      const mat = materializeClipFromBin(nextBin, nextClip);
+      const rt = nextClip ? nextRuntime[nextClip.id] : undefined;
+      const firstLot = mat.lots[0] ?? null;
+      const firstLabel = mat.labels[0] ?? null;
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        clipRuntime: nextRuntime,
+        terrainGridByBin: nextTerrains,
+        terrainGrid: nextBin ? (nextTerrains[nextBin.id] ?? null) : null,
+        currentFrame: mat.savedFrame,
+        seekNonce: s.seekNonce + 1,
+        isPlaying: false,
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: mat.trimmedViewRange,
+        proxyVideoPath: rt?.proxyVideoPath ?? null,
+        proxyLoading: rt?.phase === 'proxying',
+        proxyProgress: rt?.phase === 'proxying' ? rt.progress : 0,
+        proxyMessage: rt?.phase === 'proxying' ? rt.message : '',
+        trackProgress: { active: false, progress: 0, message: '' },
+        selectedLotId: firstLot?.id ?? null,
+        selectedLotIds: firstLot ? [firstLot.id] : [],
+        selectedLabelId: firstLabel?.id ?? null,
+        selectedLabelIds: firstLabel ? [firstLabel.id] : [],
+        kmlLotsBackup: mat.kmlLotsBackup,
+        project: {
+          ...flushed,
+          kmlBins: nextBins,
+          activeBinId: nextBin?.id ?? null,
+          activeClipId: nextClip?.id ?? null,
+          originWgs84: mat.originWgs84,
+          kmlSourcePath: mat.kmlSourcePath,
+          sourceVideo: mat.sourceVideo,
+          cameraTrack: mat.cameraTrack,
+          lots: mat.lots,
+          labels: mat.labels,
+          kmlPoints: mat.kmlPoints,
+          timelineOrder: mat.timelineOrder,
+        },
+      };
+    }),
+
+  renameKmlBin: (binId, name) =>
+    set((s) => {
+      const trimmed = name.trim();
+      if (!trimmed) return s;
+      const bins = s.project.kmlBins ?? [];
+      if (!bins.some((b) => b.id === binId)) return s;
+      return {
+        project: {
+          ...s.project,
+          kmlBins: bins.map((b) => (b.id === binId ? { ...b, name: trimmed } : b)),
+        },
+      };
+    }),
+
+  applyBinStylesToBin: (sourceBinId, targetBinId) =>
+    set((s) => {
+      if (sourceBinId === targetBinId) return s;
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const bins = [...(flushed.kmlBins ?? [])];
+      const srcBin = bins.find((b) => b.id === sourceBinId);
+      const dstIdx = bins.findIndex((b) => b.id === targetBinId);
+      if (!srcBin || dstIdx < 0) return s;
+
+      const tpl = extractBinStyleTemplate(srcBin);
+      const dstBin = bins[dstIdx];
+      const styled = applyStyleTemplateToLotsAndLabels(dstBin.lots, dstBin.labels, tpl);
+      const updatedDst: KmlBin = {
+        ...dstBin,
+        lots: styled.lots,
+        labels: styled.labels,
+      };
+      bins[dstIdx] = updatedDst;
+
+      // If targetBin is currently active, re-materialize so the 3D viewport updates immediately!
+      if (flushed.activeBinId === targetBinId) {
+        const activeClip =
+          updatedDst.clips.find((c) => c.id === flushed.activeClipId) ?? null;
+        const mat = materializeClipFromBin(updatedDst, activeClip);
+        return {
+          undoStack: [...s.undoStack.slice(-39), flushed],
+          redoStack: [],
+          project: {
+            ...flushed,
+            kmlBins: bins,
+            lots: mat.lots,
+            labels: mat.labels,
+          },
+        };
+      }
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        project: { ...flushed, kmlBins: bins },
+      };
+    }),
+
+  setClipRuntime: (clipId, patch) =>
+    set((s) => {
+      const prev = s.clipRuntime[clipId] ?? defaultClipRuntime();
+      const next: ClipRuntimeState = { ...prev, ...patch };
+      const nextRuntime = { ...s.clipRuntime, [clipId]: next };
+      const isActive = s.project.activeClipId === clipId;
+
+      if (!isActive) {
+        return { clipRuntime: nextRuntime };
+      }
+
+      return {
+        clipRuntime: nextRuntime,
+        proxyVideoPath:
+          patch.proxyVideoPath !== undefined ? patch.proxyVideoPath : s.proxyVideoPath,
+        proxyLoading: next.phase === 'proxying',
+        proxyProgress: next.phase === 'proxying' ? next.progress : 0,
+        proxyMessage: next.phase === 'proxying' ? next.message : '',
+        trackProgress:
+          next.phase === 'tracking'
+            ? { active: true, progress: next.progress, message: next.message, error: null }
+            : next.phase === 'error'
+              ? { active: false, progress: 0, message: next.message, error: next.error ?? next.message }
+              : next.phase === 'ready'
+                ? { active: false, progress: 1, message: next.message }
+                : s.trackProgress.active
+                  ? { active: false, progress: 0, message: '' }
+                  : s.trackProgress,
+      };
+    }),
+
+  updateClipMetadata: (binId, clipId, meta) =>
+    set((s) => {
+      const bins = [...(s.project.kmlBins ?? [])];
+      const bIdx = bins.findIndex((b) => b.id === binId);
+      if (bIdx < 0) return s;
+      const bin = bins[bIdx];
+      const cIdx = bin.clips.findIndex((c) => c.id === clipId);
+      if (cIdx < 0) return s;
+
+      const last = Math.max(1, meta.frameCount - 1);
+      const defaultTrimEnd =
+        meta.hasEmbeddedDjiTelemetry || meta.srtTelemetryPath
+          ? last
+          : Math.min(last, Math.round(meta.fps * 15));
+      const clip = bin.clips[cIdx];
+
+      const lotOverrides = { ...clip.lotOverrides };
+      for (const l of bin.lots) {
+        const prev = lotOverrides[l.id];
+        lotOverrides[l.id] = {
+          ...(prev ?? {}),
+          visible: prev ? prev.visible : l.visible,
+          inFrame: prev ? Math.min(last - 1, prev.inFrame) : 0,
+          outFrame: prev && prev.outFrame !== 300 ? Math.min(last, prev.outFrame) : last,
+          animationPreset: prev?.animationPreset ?? l.animation.preset,
+          transitionFrames: prev?.transitionFrames ?? l.animation.transitionFrames,
+        };
+      }
+      const labelOverrides = { ...clip.labelOverrides };
+      for (const lb of bin.labels) {
+        const prev = labelOverrides[lb.id];
+        labelOverrides[lb.id] = {
+          ...(prev ?? {}),
+          visible: prev ? prev.visible : lb.visible !== false,
+          inFrame: prev ? Math.min(last - 1, prev.inFrame) : 0,
+          outFrame: prev && prev.outFrame !== 300 ? Math.min(last, prev.outFrame) : last,
+          scale: prev?.scale !== undefined ? prev.scale : lb.scale,
+          rotationDeg: prev?.rotationDeg !== undefined ? prev.rotationDeg : lb.rotationDeg,
+          pitchDeg: prev?.pitchDeg !== undefined ? prev.pitchDeg : lb.pitchDeg,
+          rollDeg: prev?.rollDeg !== undefined ? prev.rollDeg : lb.rollDeg,
+          anchorEnu: prev?.anchorEnu ?? ([...lb.anchorEnu] as [number, number, number]),
+          offsetEnu: prev?.offsetEnu ?? ([...lb.offsetEnu] as [number, number, number]),
+        };
+      }
+
+      const updatedClip: ProjectClip = {
+        ...clip,
+        sourceVideo: meta,
+        trimStartFrame: 0,
+        trimEndFrame: clip.sourceVideo ? Math.min(last, clip.trimEndFrame) : defaultTrimEnd,
+        lotOverrides,
+        labelOverrides,
+      };
+      const nextClips = [...bin.clips];
+      nextClips[cIdx] = updatedClip;
+      bins[bIdx] = { ...bin, clips: nextClips };
+
+      const isActive = s.project.activeBinId === binId && s.project.activeClipId === clipId;
+      if (!isActive) {
+        return { project: { ...s.project, kmlBins: bins } };
+      }
+
+      const mat = materializeClipFromBin(bins[bIdx], updatedClip);
+      return {
+        trimStartFrame: mat.trimStartFrame,
+        trimEndFrame: mat.trimEndFrame,
+        trimmedViewRange: null,
+        project: {
+          ...s.project,
+          kmlBins: bins,
+          sourceVideo: meta,
+          lots: mat.lots,
+          labels: mat.labels,
+        },
+      };
+    }),
+
+  updateClipCameraTrack: (binId, clipId, track, jobId = null, originOverride = null) =>
+    set((s) => {
+      const bins = [...(s.project.kmlBins ?? [])];
+      const bIdx = bins.findIndex((b) => b.id === binId);
+      if (bIdx < 0) return s;
+      const bin = bins[bIdx];
+      const cIdx = bin.clips.findIndex((c) => c.id === clipId);
+      if (cIdx < 0) return s;
+
+      const clip = bin.clips[cIdx];
+      const clipHadTrack = Boolean(clip.cameraTrack?.frames?.length);
+      let nextLabelOverrides = clip.labelOverrides;
+      if (!clipHadTrack && track.frames.length > 0 && bin.labels.length > 0) {
+        const yaw = computeCameraFacingYawDeg(track.frames, clip.savedFrame ?? 0);
+        // Check if this clip points straight down (nadir: camera forward Z < -0.88 => pitch < -62°)
+        const samplePose = track.frames[Math.min(track.frames.length - 1, Math.max(0, clip.savedFrame ?? 0))];
+        const fwdZ = samplePose?.rMat && samplePose.rMat.length === 9 ? samplePose.rMat[8] : 0;
+        const isNadir = fwdZ < -0.88;
+        const maxF = clip.sourceVideo ? Math.max(1, clip.sourceVideo.frameCount - 1) : 300;
+        const updated = { ...clip.labelOverrides };
+        for (const lb of bin.labels) {
+          const prev = updated[lb.id];
+          const curRot = prev?.rotationDeg ?? lb.rotationDeg;
+          const curPitch = prev?.pitchDeg ?? lb.pitchDeg;
+          if (lb.id.startsWith('lbl_kml_') && curRot === 0) {
+            updated[lb.id] = {
+              ...(prev ?? {
+                visible: lb.visible !== false,
+                inFrame: 0,
+                outFrame: maxF,
+                scale: lb.scale,
+                rollDeg: lb.rollDeg,
+                anchorEnu: [...lb.anchorEnu] as [number, number, number],
+                offsetEnu: [...lb.offsetEnu] as [number, number, number],
+              }),
+              rotationDeg: yaw,
+              pitchDeg: isNadir ? 0 : curPitch,
+            };
+          }
+        }
+        nextLabelOverrides = updated;
+      }
+
+      const updatedClip: ProjectClip = {
+        ...clip,
+        cameraTrack: track,
+        labelOverrides: nextLabelOverrides,
+      };
+      const nextClips = [...bin.clips];
+      nextClips[cIdx] = updatedClip;
+      const updatedBin: KmlBin = {
+        ...bin,
+        originWgs84: bin.originWgs84 ?? originOverride ?? null,
+        clips: nextClips,
+      };
+      bins[bIdx] = updatedBin;
+
+      const isActive = s.project.activeBinId === binId && s.project.activeClipId === clipId;
+      if (!isActive) {
+        return { project: { ...s.project, kmlBins: bins } };
+      }
+
+      const nextActiveLabels = s.project.labels.map((lb) => {
+        const ov = nextLabelOverrides[lb.id];
+        return ov && !clipHadTrack && lb.id.startsWith('lbl_kml_') && lb.rotationDeg === 0
+          ? {
+              ...lb,
+              rotationDeg: ov.rotationDeg ?? lb.rotationDeg,
+              pitchDeg: ov.pitchDeg ?? lb.pitchDeg,
+            }
+          : lb;
+      });
+
+      return {
+        activeTrackJobId: jobId ?? s.activeTrackJobId,
+        project: {
+          ...s.project,
+          kmlBins: bins,
+          originWgs84: s.project.originWgs84 ?? originOverride ?? null,
+          cameraTrack: track,
+          labels: nextActiveLabels,
+        },
+      };
+    }),
+
+  setTerrainGridForBin: (binId, grid) =>
+    set((s) => {
+      const nextMap = { ...s.terrainGridByBin };
+      if (grid) {
+        nextMap[binId] = grid;
+      } else {
+        delete nextMap[binId];
+      }
+      return {
+        terrainGridByBin: nextMap,
+        terrainGrid: s.project.activeBinId === binId ? grid : s.terrainGrid,
+      };
+    }),
   setTimelineFocus: (focus) => set({ timelineFocus: focus }),
 
   setSourceVideo: (meta, proxyPath = null) =>
@@ -438,14 +1602,36 @@ export const useProjectStore = create<AppState>((set) => ({
           lb.id.startsWith('lbl_kml_') && lb.rotationDeg === 0 ? { ...lb, rotationDeg: yaw } : lb
         );
       }
-      return {
-        activeTrackJobId: jobId ?? s.activeTrackJobId,
-        project: {
+      const nextProj = flushActiveIntoBins(
+        {
           ...s.project,
           originWgs84: s.project.originWgs84 ?? originOverride ?? null,
           cameraTrack: track,
           labels: nextLabels,
         },
+        {
+          currentFrame: s.currentFrame,
+          trimStartFrame: s.trimStartFrame,
+          trimEndFrame: s.trimEndFrame,
+          trimmedViewRange: s.trimmedViewRange,
+          kmlLotsBackup: s.kmlLotsBackup,
+        }
+      );
+      const nextRuntime = { ...s.clipRuntime };
+      if (s.project.activeClipId && track.frames.length > 0) {
+        const prevRt = nextRuntime[s.project.activeClipId] ?? defaultClipRuntime();
+        nextRuntime[s.project.activeClipId] = {
+          ...prevRt,
+          phase: 'ready',
+          progress: 1,
+          message: 'Tracked',
+          error: null,
+        };
+      }
+      return {
+        activeTrackJobId: jobId ?? s.activeTrackJobId,
+        clipRuntime: nextRuntime,
+        project: nextProj,
       };
     }),
 
@@ -491,9 +1677,18 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => ({
       selectedLotId: id,
       selectedLotIds: preserveMulti ? s.selectedLotIds : id ? [id] : [],
+      selectedTimelineKeys: preserveMulti
+        ? s.selectedTimelineKeys
+        : id
+          ? [`lot:${id}`]
+          : [],
       timelineFocus: id ? 'lot' : 'work_range',
     })),
-  setSelectedLotIds: (ids) => set({ selectedLotIds: ids }),
+  setSelectedLotIds: (ids) =>
+    set({
+      selectedLotIds: ids,
+      selectedTimelineKeys: ids.map((id) => `lot:${id}`),
+    }),
   updateLot: (id, patch) =>
     set((s) => ({
       project: {
@@ -663,9 +1858,18 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => ({
       selectedLabelId: id,
       selectedLabelIds: preserveMulti ? s.selectedLabelIds : id ? [id] : [],
+      selectedTimelineKeys: preserveMulti
+        ? s.selectedTimelineKeys
+        : id
+          ? [`label:${id}`]
+          : [],
       timelineFocus: id ? 'label' : 'work_range',
     })),
-  setSelectedLabelIds: (ids) => set({ selectedLabelIds: ids }),
+  setSelectedLabelIds: (ids) =>
+    set({
+      selectedLabelIds: ids,
+      selectedTimelineKeys: ids.map((id) => `label:${id}`),
+    }),
   addLabel: (label) =>
     set((s) => {
       const nextOrder = getUnifiedTimelineOrder(s.project);
@@ -977,6 +2181,103 @@ export const useProjectStore = create<AppState>((set) => ({
       };
     }),
 
+  setSelectedTimelineKeys: (keys) =>
+    set((s) => {
+      const unique = Array.from(new Set(keys));
+      const lotIds = unique
+        .filter((k) => k.startsWith('lot:'))
+        .map((k) => k.slice(4));
+      const labelIds = unique
+        .filter((k) => k.startsWith('label:'))
+        .map((k) => k.slice(6));
+      const lastKey = unique[unique.length - 1] ?? null;
+      return {
+        selectedTimelineKeys: unique,
+        selectedLotIds: lotIds,
+        selectedLabelIds: labelIds,
+        selectedLotId: lotIds.length > 0 ? lotIds[lotIds.length - 1] : s.selectedLotId,
+        selectedLabelId:
+          labelIds.length > 0 ? labelIds[labelIds.length - 1] : s.selectedLabelId,
+        timelineFocus: lastKey
+          ? lastKey.startsWith('label:')
+            ? 'label'
+            : 'lot'
+          : 'work_range',
+      };
+    }),
+
+  selectAllTimelineTracks: () => {
+    const s = get();
+    const lotMap = new Map(s.project.lots.map((l) => [l.id, l]));
+    const labelMap = new Map(s.project.labels.map((lb) => [lb.id, lb]));
+    const visibleKeys = getUnifiedTimelineOrder(s.project).filter((k) => {
+      if (k.startsWith('lot:')) return Boolean(lotMap.get(k.slice(4))?.visible);
+      if (k.startsWith('label:')) {
+        const lb = labelMap.get(k.slice(6));
+        return Boolean(lb && lb.visible !== false);
+      }
+      return false;
+    });
+    if (visibleKeys.length === 0) return 0;
+    s.setSelectedTimelineKeys(visibleKeys);
+    return visibleKeys.length;
+  },
+
+  trimTimelineKeysInOut: (keys, edge, frame, maxFrame) => {
+    let trimmedCount = 0;
+    set((s) => {
+      const lotIdSet = new Set(
+        keys.filter((k) => k.startsWith('lot:')).map((k) => k.slice(4))
+      );
+      const labelIdSet = new Set(
+        keys.filter((k) => k.startsWith('label:')).map((k) => k.slice(6))
+      );
+      const matchedLots = s.project.lots.filter((l) => lotIdSet.has(l.id)).length;
+      const matchedLabels = s.project.labels.filter((lb) => labelIdSet.has(lb.id)).length;
+      trimmedCount = matchedLots + matchedLabels;
+      if (trimmedCount === 0) return s;
+
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+
+      const nextLots = flushed.lots.map((l) => {
+        if (!lotIdSet.has(l.id)) return l;
+        if (edge === 'in') {
+          const nextIn = Math.max(0, Math.min(l.animation.outFrame - 2, frame));
+          return { ...l, animation: { ...l.animation, inFrame: nextIn } };
+        }
+        const nextOut = Math.min(maxFrame, Math.max(l.animation.inFrame + 2, frame));
+        return { ...l, animation: { ...l.animation, outFrame: nextOut } };
+      });
+
+      const nextLabels = flushed.labels.map((lb) => {
+        if (!labelIdSet.has(lb.id)) return lb;
+        if (edge === 'in') {
+          const nextIn = Math.max(0, Math.min(lb.animation.outFrame - 2, frame));
+          return { ...lb, animation: { ...lb.animation, inFrame: nextIn } };
+        }
+        const nextOut = Math.min(maxFrame, Math.max(lb.animation.inFrame + 2, frame));
+        return { ...lb, animation: { ...lb.animation, outFrame: nextOut } };
+      });
+
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+        project: {
+          ...flushed,
+          lots: nextLots,
+          labels: nextLabels,
+        },
+      };
+    });
+    return trimmedCount;
+  },
+
   setPendingLandmark: (pt) => set({ pendingLandmark: pt }),
   addLandmark: (lm) =>
     set((s) => {
@@ -1109,32 +2410,79 @@ export const useProjectStore = create<AppState>((set) => ({
         },
       };
     }),
-  setTerrainGrid: (grid) => set({ terrainGrid: grid }),
+  setTerrainGrid: (grid) =>
+    set((s) => {
+      const binId = s.project.activeBinId;
+      if (!binId) return { terrainGrid: grid };
+      const nextMap = { ...s.terrainGridByBin };
+      if (grid) nextMap[binId] = grid;
+      else delete nextMap[binId];
+      return { terrainGrid: grid, terrainGridByBin: nextMap };
+    }),
   requestPinAutoSolve: () => set((s) => ({ pinAutoSolveNonce: s.pinAutoSolveNonce + 1 })),
 
   pushUndoSnapshot: () =>
-    set((s) => ({
-      undoStack: [...s.undoStack.slice(-39), s.project],
-      redoStack: [],
-    })),
+    set((s) => {
+      const flushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      return {
+        undoStack: [...s.undoStack.slice(-39), flushed],
+        redoStack: [],
+      };
+    }),
   undo: () =>
     set((s) => {
       if (s.undoStack.length === 0) return s;
       const prev = s.undoStack[s.undoStack.length - 1];
+      const curFlushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const switched =
+        prev.activeBinId !== s.project.activeBinId ||
+        prev.activeClipId !== s.project.activeClipId;
+      const rt = prev.activeClipId ? s.clipRuntime[prev.activeClipId] : undefined;
       return {
         project: prev,
         undoStack: s.undoStack.slice(0, -1),
-        redoStack: [...s.redoStack.slice(-39), s.project],
+        redoStack: [...s.redoStack.slice(-39), curFlushed],
+        proxyVideoPath: switched ? (rt?.proxyVideoPath ?? null) : s.proxyVideoPath,
+        terrainGrid: prev.activeBinId ? (s.terrainGridByBin[prev.activeBinId] ?? s.terrainGrid) : null,
+        seekNonce: switched ? s.seekNonce + 1 : s.seekNonce,
+        isPlaying: switched ? false : s.isPlaying,
       };
     }),
   redo: () =>
     set((s) => {
       if (s.redoStack.length === 0) return s;
       const next = s.redoStack[s.redoStack.length - 1];
+      const curFlushed = flushActiveIntoBins(s.project, {
+        currentFrame: s.currentFrame,
+        trimStartFrame: s.trimStartFrame,
+        trimEndFrame: s.trimEndFrame,
+        trimmedViewRange: s.trimmedViewRange,
+        kmlLotsBackup: s.kmlLotsBackup,
+      });
+      const switched =
+        next.activeBinId !== s.project.activeBinId ||
+        next.activeClipId !== s.project.activeClipId;
+      const rt = next.activeClipId ? s.clipRuntime[next.activeClipId] : undefined;
       return {
         project: next,
-        undoStack: [...s.undoStack.slice(-39), s.project],
+        undoStack: [...s.undoStack.slice(-39), curFlushed],
         redoStack: s.redoStack.slice(0, -1),
+        proxyVideoPath: switched ? (rt?.proxyVideoPath ?? null) : s.proxyVideoPath,
+        terrainGrid: next.activeBinId ? (s.terrainGridByBin[next.activeBinId] ?? s.terrainGrid) : null,
+        seekNonce: switched ? s.seekNonce + 1 : s.seekNonce,
+        isPlaying: switched ? false : s.isPlaying,
       };
     }),
 

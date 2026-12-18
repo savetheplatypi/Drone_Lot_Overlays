@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron';
 import { ChildProcess, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -10,6 +10,10 @@ const ENGINE_URL = `http://127.0.0.1:${ENGINE_PORT}`;
 
 let mainWindow: BrowserWindow | null = null;
 let engineProc: ChildProcess | null = null;
+let projectIsDirty = false;
+let projectTitleLabel = 'Untitled Lot Project';
+let allowCloseWithoutPrompt = false;
+let closePromptOpen = false;
 
 function resolveSidecarCommand(): { cmd: string; args: string[]; cwd: string } | null {
   // Packaged sidecar inside resources/engine/lot-engine(.exe on Windows, lot-engine on macOS)
@@ -113,8 +117,45 @@ function createWindow(): void {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
 
+  mainWindow.on('close', (e) => {
+    if (allowCloseWithoutPrompt || !projectIsDirty) {
+      return;
+    }
+    e.preventDefault();
+    if (closePromptOpen || !mainWindow) return;
+    closePromptOpen = true;
+    dialog
+      .showMessageBox(mainWindow, {
+        type: 'warning',
+        title: 'Unsaved Changes',
+        message: `Save changes to "${projectTitleLabel}" before closing?`,
+        detail:
+          'Your latest edits to lots, labels, alignment, timeline, or media bins will be lost if you close without saving.',
+        buttons: ['Save', "Don't Save", 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      })
+      .then(({ response }) => {
+        closePromptOpen = false;
+        if (!mainWindow) return;
+        if (response === 0) {
+          // Ask renderer to save, then close once renderer confirms
+          mainWindow.webContents.send('app:requestSaveBeforeClose');
+        } else if (response === 1) {
+          allowCloseWithoutPrompt = true;
+          mainWindow.close();
+        }
+      })
+      .catch(() => {
+        closePromptOpen = false;
+      });
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+    allowCloseWithoutPrompt = false;
+    closePromptOpen = false;
   });
 }
 
@@ -133,6 +174,18 @@ function registerIpcHandlers(): void {
     return res.canceled ? null : res.filePaths[0];
   });
 
+  ipcMain.handle('dialog:openVideos', async () => {
+    const res = await dialog.showOpenDialog({
+      title: 'Select Drone Video Clip(s)',
+      filters: [
+        { name: 'Video Files', extensions: ['mp4', 'mov', 'mkv', 'avi', 'm4v'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+      properties: ['openFile', 'multiSelections'],
+    });
+    return res.canceled ? [] : res.filePaths;
+  });
+
   ipcMain.handle('dialog:openKml', async () => {
     const res = await dialog.showOpenDialog({
       title: 'Select KML or KMZ Lot Boundary File',
@@ -141,6 +194,14 @@ function registerIpcHandlers(): void {
         { name: 'All Files', extensions: ['*'] },
       ],
       properties: ['openFile'],
+    });
+    return res.canceled ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('dialog:openDirectory', async (_e, title?: string) => {
+    const res = await dialog.showOpenDialog({
+      title: title || 'Select Output Folder',
+      properties: ['openDirectory', 'createDirectory'],
     });
     return res.canceled ? null : res.filePaths[0];
   });
@@ -201,8 +262,47 @@ function registerIpcHandlers(): void {
     return true;
   });
 
+  ipcMain.handle('fs:writeText', async (_e, filePath: string, content: string) => {
+    fs.writeFileSync(path.normalize(filePath), content, 'utf-8');
+    return true;
+  });
+
+  ipcMain.handle('fs:exists', (_e, filePath: string) => {
+    if (!filePath) return false;
+    return fs.existsSync(path.normalize(filePath));
+  });
+
   ipcMain.handle('fonts:list', () => listSystemFonts());
   ipcMain.handle('fonts:loadFile', (_e, filePath: string) => loadFontAsBase64(filePath));
+
+  ipcMain.handle('shell:revealInFolder', (_e, filePath: string) => {
+    if (!filePath) return false;
+    shell.showItemInFolder(path.normalize(filePath));
+    return true;
+  });
+
+  ipcMain.handle('shell:openFolder', async (_e, dirPath: string) => {
+    if (!dirPath) return false;
+    const err = await shell.openPath(path.normalize(dirPath));
+    return err === '';
+  });
+
+  ipcMain.on('app:setDirtyState', (_e, dirty: boolean, projectLabel?: string) => {
+    projectIsDirty = Boolean(dirty);
+    if (projectLabel) projectTitleLabel = projectLabel;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const suffix = projectTitleLabel ? ` — ${projectTitleLabel}` : '';
+      mainWindow.setTitle(`Drone Lot Overlays${suffix}${projectIsDirty ? ' •' : ''}`);
+    }
+  });
+
+  ipcMain.on('app:confirmCloseAfterSave', (_e, saved: boolean) => {
+    if (saved && mainWindow && !mainWindow.isDestroyed()) {
+      projectIsDirty = false;
+      allowCloseWithoutPrompt = true;
+      mainWindow.close();
+    }
+  });
 }
 
 protocol.registerSchemesAsPrivileged([

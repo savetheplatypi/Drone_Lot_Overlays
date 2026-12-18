@@ -45,9 +45,22 @@ def get_geoid_undulation_m(lat_deg: float, lon_deg: float) -> float:
 
 
 def _quat_wxyz_to_euler_rad(w: float, x: float, y: float, z: float) -> Tuple[float, float, float]:
-    """Decode DJI djmd 32-bit float gimbal quaternion (w, x, y, z) to exact (yaw, pitch, roll) radians."""
+    """Decode DJI djmd 32-bit float gimbal quaternion (w, x, y, z) to exact (yaw, pitch, roll) radians.
+
+    Handles nadir/zenith gimbal lock (|pitch| > 83°) cleanly using the exact rotation-matrix
+    combined heading atan2(-R01, R11) with roll=0 so straight-down drone shots never suffer
+    0/0 yaw/roll scrambling.
+    """
+    sin_p = max(-1.0, min(1.0, 2.0 * (w * y - z * x)))
+    pitch = math.asin(sin_p)
+    if abs(sin_p) > 0.9925:
+        # Gimbal lock near pitch = ±90°: yaw ± roll collapses into a single in-plane heading!
+        r01 = 2.0 * (x * y - w * z)
+        r11 = 1.0 - 2.0 * (x * x + z * z)
+        yaw = math.atan2(-r01, r11)
+        roll = 0.0
+        return yaw, pitch, roll
     yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
-    pitch = math.asin(max(-1.0, min(1.0, 2.0 * (w * y - z * x))))
     roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
     return yaw, pitch, roll
 
@@ -339,29 +352,22 @@ def yaw_pitch_roll_to_enu_r_w2c(
     ENU: +X East, +Y North, +Z Up.
     OpenCV camera: +X Right, +Y Down, +Z Forward.
     yaw_deg: clockwise from North (0=N, +90=E, -90=W).
-    pitch_deg: 0=horizon, negative=tilted downward.
+    pitch_deg: 0=horizon, negative=tilted downward (-90=straight-down nadir).
+
+    Uses exact analytic basis vectors so straight-down nadir shots (pitch = -90° or even
+    slightly past -90° during calibration) have ZERO singularity and never lose yaw heading
+    or flip 180°.
     """
     yaw = math.radians(yaw_deg)
     pitch = math.radians(pitch_deg)
     roll = math.radians(roll_deg)
 
-    fwd = np.array(
-        [
-            math.sin(yaw) * math.cos(pitch),
-            math.cos(yaw) * math.cos(pitch),
-            math.sin(pitch),
-        ],
-        dtype=np.float64,
-    )
-    fwd /= max(1e-9, float(np.linalg.norm(fwd)))
-    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    right = np.cross(fwd, world_up)
-    if np.linalg.norm(right) < 1e-6:
-        right = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-    else:
-        right /= np.linalg.norm(right)
-    down = np.cross(fwd, right)
-    down /= np.linalg.norm(down)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+
+    right = np.array([cy, -sy, 0.0], dtype=np.float64)
+    fwd = np.array([sy * cp, cy * cp, sp], dtype=np.float64)
+    down = np.array([sy * sp, cy * sp, -cp], dtype=np.float64)
 
     if abs(roll) > 1e-6:
         cr, sr = math.cos(roll), math.sin(roll)

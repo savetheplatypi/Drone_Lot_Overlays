@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.0 — Multi-File KML Media Bins, Batch Export Queue & NLE `.xml` Sync
+
+### Multi-Clip & Multi-KML Workspace
+- **KML-Grouped Left Media Bins**: Organize multiple drone shots under shared KML/KMZ bins (and import multiple KMLs into a single `.lotproj` v1.1 project, with automatic migration of v1.0 projects).
+- **Native Drag & Drop + First-Time Onboarding**: Drag drone clips and `.kml`/`.kmz` files directly from Windows Explorer or macOS Finder into bins or the viewport, with a smart first-time assignment prompt + mini-walkthrough, inline click-to-rename bin headers, drag-between-bins reassignment, and right-click **Reveal in Explorer / Reveal in Finder**.
+- **Prioritized Background Queue**: Active clip probes, proxies, auto-tracks, and auto-plays first while remaining dropped clips build proxies and calibrate sequentially in the background with live progress indicators.
+- **Smart Shared vs. Per-Clip Sync**: Lot fill/border/surface styling and label fonts/colors sync across all clips in a KML bin (plus 1-click cross-KML style inheritance & Copy/Paste Style), while each clip keeps independent camera tracking, manual alignment, Work Range, Trim view, layer visibility, In/Out timing, **per-clip lot animations**, and **per-clip label scale/orientation/placement** (auto-flattening on nadir shots and standing upright on oblique shots).
+
+### Batch Export Queue & DaVinci Resolve / Premiere Pro `.xml` Sync
+- **Multi-Select Batch Export Queue**: `Shift+Click` / `Ctrl+Click` multiple clips across bins (without interrupting the active 3D viewport) and export all selected clips, an entire KML bin, or all tracked clips using shared codec & range settings while honoring each clip's individual Work Range (`In–Out`) and cached 3D DEM terrain holdout.
+- **Drag-and-Drop FCP7 `.xml` (`xmeml v5`) Export**: Optional `.xml` checkbox generates a linked timeline (or multi-sequence project in batch mode, one named sequence per clip) with **Track 1 = original source clip** and **Track 2 = frame-synced straight-alpha overlay** ready to drop directly into DaVinci Resolve or Adobe Premiere Pro.
+- **Output Destination & Overwrite Protection**: Remembered output folder, optional *"Save each overlay next to its original source clip"*, optional `_2` / `_3` auto-numbering, and an overwrite warning popup with a *"Don't warn me again"* toggle.
+
+### Timeline, Nadir 3D Accuracy & Quality-of-Life
+- **Slim Top Work Area Strip + `Trim` / `Release`**: Shrunk the gold Work Area bar to the top ruler edge with drag-to-slide (leaving the full ruler unobstructed for playhead scrubbing), plus After Effects-style **Trim** and **Release** buttons beside the Work Range scissor icon.
+- **Timeline Multi-Select (`Shift+Click`, `Ctrl+Click`, `Ctrl+A`) & `Delete` Key**: Select multiple mixed Lot & Label tracks to batch-trim In/Out points with `[` / `]` in one undoable step, or remove selected lots/labels with `Delete`/`Backspace`.
+- **Nadir (`-90°`) Alignment & Terrain Holdout Fixes**: Eliminated Euler gimbal-lock & `cross(fwd, world_up)` singularities on straight-down shots, added nadir-aware horizontal `(dE, dN, dYaw)` coarse alignment, increased uniform DEM subdivision (`subLevels = 3`), and deepened terrain holdout clearance (`-4.0m`) to prevent local DEM bumps poking through fills.
+- **Camera-Distance Label Auto-Scaling**: Distant landmarks (mountain peaks, town centers) automatically scale proportionally with live camera distance so `100%` stays crisp at any range.
+- **Unsaved Changes Close Guard, Local Cache Controls & Tabbed Help**: Native `Save / Don't Save / Cancel` prompt before closing with unsaved edits, Local Cache path viewer + **Clear Cache** in Settings, hover-reveal collapse/expand arrows on both side panel splitters, and a tabbed `?` Help modal with **Shortcuts**, **Workflow**, **Survey/Illustration Disclaimer**, and **FFmpeg LGPL v2.1+ Licenses**.
+
+---
+
 ## v1.0.0 — Initial Public Release
 
 ### 3D Tracking, Geodesy & Alignment

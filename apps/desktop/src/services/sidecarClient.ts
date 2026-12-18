@@ -38,6 +38,36 @@ export async function checkEngineHealth(): Promise<{ ok: boolean; version: strin
   return resp.json();
 }
 
+export interface CacheInfoResponse {
+  cacheDir: string;
+  totalBytes: number;
+  proxyBytes: number;
+  proxyCount: number;
+  satBytes: number;
+  satCount: number;
+  demBytes: number;
+  demCount: number;
+}
+
+export interface CacheClearResponse {
+  cacheDir: string;
+  clearedBytes: number;
+  filesRemoved: number;
+  skippedFiles: number;
+  remainingBytes: number;
+}
+
+export async function fetchCacheInfo(): Promise<CacheInfoResponse> {
+  const base = await getBaseUrl();
+  const resp = await fetch(`${base}/cache/info`);
+  if (!resp.ok) throw new Error(`Failed reading cache info (${resp.status})`);
+  return resp.json();
+}
+
+export async function clearEngineCache(): Promise<CacheClearResponse> {
+  return postJson<CacheClearResponse>('/cache/clear', {});
+}
+
 export async function probeVideoFile(videoPath: string): Promise<SourceVideoMeta> {
   return postJson<SourceVideoMeta>('/probe', { videoPath });
 }

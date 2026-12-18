@@ -68,8 +68,8 @@ export class TerrainMeshLayer {
       depthTest: true,
       side: THREE.DoubleSide,
       polygonOffset: true,
-      polygonOffsetFactor: 2,
-      polygonOffsetUnits: 2,
+      polygonOffsetFactor: 3,
+      polygonOffsetUnits: 3,
     });
   }
 
@@ -88,9 +88,9 @@ export class TerrainMeshLayer {
         const idx = r * cols + c;
         positions[idx * 3] = e;
         positions[idx * 3 + 1] = n;
-        // Sit -2.5m underneath the 96x96 DEM surface so close-up lots stay watertight while steep
-        // mountain ridges still cleanly occlude far-side lots behind them!
-        positions[idx * 3 + 2] = zValues[idx] - 2.5;
+        // Sit -4.0m underneath the 96x96 DEM surface so close-up nadir/oblique lots never suffer
+        // local DEM bump poke-through, while steep mountain ridges still cleanly occlude far-side lots!
+        positions[idx * 3 + 2] = zValues[idx] - 4.0;
       }
     }
 

@@ -47,6 +47,7 @@ export const TimelineBar: React.FC = () => {
     selectedLotIds,
     selectedLabelId,
     selectedLabelIds,
+    selectedTimelineKeys,
     inspectorTab,
     timelineFocus,
     setCurrentFrame,
@@ -56,6 +57,7 @@ export const TimelineBar: React.FC = () => {
     releaseTrimmedComp,
     selectLot,
     selectLabel,
+    setSelectedTimelineKeys,
     setInspectorTab,
     setTimelineFocus,
     updateLotAnimation,
@@ -69,11 +71,12 @@ export const TimelineBar: React.FC = () => {
   const [drag, setDrag] = useState<DragAction | null>(null);
   const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null);
   const [timelineHeight, setTimelineHeight] = useState(208);
+  const [anchorKey, setAnchorKey] = useState<string | null>(null);
 
   // Auto-scroll and center the newly selected Lot or Label track row in the lower timeline
-  // whenever the user selects a layer in the 3D viewport or right inspector!
+  // whenever the user selects a single layer in the 3D viewport or right inspector!
   useEffect(() => {
-    if (drag) return;
+    if (drag || selectedTimelineKeys.length > 1) return;
     const container = listContainerRef.current;
     if (!container) return;
     let targetKey: string | null = null;
@@ -172,16 +175,60 @@ export const TimelineBar: React.FC = () => {
     return Math.max(0, rows.length - 1);
   };
 
+  const unifiedSet = new Set(unifiedItems);
+  const validTimelineSelected = selectedTimelineKeys.filter((k) => unifiedSet.has(k));
+
   const beginDrag = (e: React.PointerEvent, action: DragAction) => {
     if (!video) return;
     e.stopPropagation();
+
+    // Shift+Click (range) and Ctrl/Cmd+Click (toggle) multi-select across BOTH lots & labels in timeline!
+    if ((action.kind === 'lot' || action.kind === 'label') && (e.shiftKey || e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      const key = action.itemKey;
+      const fallbackActiveKey =
+        timelineFocus === 'label' && selectedLabelId
+          ? `label:${selectedLabelId}`
+          : timelineFocus === 'lot' && selectedLotId
+            ? `lot:${selectedLotId}`
+            : validTimelineSelected[0] ?? key;
+
+      if (e.shiftKey) {
+        const base = anchorKey && unifiedSet.has(anchorKey) ? anchorKey : fallbackActiveKey;
+        const i0 = unifiedItems.indexOf(base);
+        const i1 = unifiedItems.indexOf(key);
+        if (i0 >= 0 && i1 >= 0) {
+          const [lo, hi] = i0 <= i1 ? [i0, i1] : [i1, i0];
+          setSelectedTimelineKeys(unifiedItems.slice(lo, hi + 1));
+          return;
+        }
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        const baseList =
+          validTimelineSelected.length > 0
+            ? validTimelineSelected
+            : unifiedSet.has(fallbackActiveKey)
+              ? [fallbackActiveKey]
+              : [];
+        const next = baseList.includes(key)
+          ? baseList.filter((k) => k !== key)
+          : [...baseList, key];
+        setSelectedTimelineKeys(next.length > 0 ? next : [key]);
+        setAnchorKey(key);
+        return;
+      }
+    }
+
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     if (action.kind === 'lot') {
       if (action.edge !== 'reorder_only') pushUndoSnapshot();
+      setAnchorKey(action.itemKey);
       selectLot(action.id);
       setInspectorTab('lots');
     } else if (action.kind === 'label') {
       if (action.edge !== 'reorder_only') pushUndoSnapshot();
+      setAnchorKey(action.itemKey);
       selectLabel(action.id);
       setInspectorTab('labels');
     }
@@ -375,10 +422,26 @@ export const TimelineBar: React.FC = () => {
           {video && (
             <span
               title={video.path}
-              className="ml-2 px-2 py-0.5 rounded bg-surface border border-border/80 text-[11px] font-mono text-slate-300 flex items-center gap-1.5 max-w-[280px] truncate"
+              className="ml-2 px-2 py-0.5 rounded bg-surface border border-border/80 text-[11px] font-mono text-slate-300 flex items-center gap-1.5 max-w-[240px] truncate"
             >
               <Film className="w-3 h-3 text-red-400 shrink-0" />
               <span className="truncate">{video.path.split(/[\\/]/).pop()}</span>
+            </span>
+          )}
+          {validTimelineSelected.length > 1 && (
+            <span
+              title="Press [ or ] to trim In/Out of all selected tracks to the playhead (Ctrl+A selects all)"
+              className="ml-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/50 text-[10.5px] font-medium text-amber-200 flex items-center gap-1.5 shrink-0"
+            >
+              <span>{validTimelineSelected.length} tracks selected ([ / ] to trim)</span>
+              <button
+                type="button"
+                onClick={() => setSelectedTimelineKeys([])}
+                className="text-amber-300/80 hover:text-white font-bold leading-none"
+                title="Clear track multi-selection"
+              >
+                ×
+              </button>
             </span>
           )}
         </div>
@@ -595,9 +658,12 @@ export const TimelineBar: React.FC = () => {
               const leftPct = toPct(Math.max(viewStart, lot.animation.inFrame));
               const rightPct = toPct(Math.min(viewEnd, lot.animation.outFrame));
               const widthPct = Math.max(1.5, rightPct - leftPct);
+              const isMultiSelected =
+                validTimelineSelected.length > 1 && validTimelineSelected.includes(itemKey);
               const isSelected =
-                (inspectorTab === 'lots' || timelineFocus === 'lot') &&
-                (selectedLotId === lot.id || selectedLotIds.includes(lot.id));
+                isMultiSelected ||
+                ((inspectorTab === 'lots' || timelineFocus === 'lot') &&
+                  (selectedLotId === lot.id || selectedLotIds.includes(lot.id)));
               return (
                 <div
                   key={itemKey}
@@ -745,9 +811,12 @@ export const TimelineBar: React.FC = () => {
               const leftPct = toPct(Math.max(viewStart, lb.animation.inFrame));
               const rightPct = toPct(Math.min(viewEnd, lb.animation.outFrame));
               const widthPct = Math.max(1.5, rightPct - leftPct);
+              const isMultiSelected =
+                validTimelineSelected.length > 1 && validTimelineSelected.includes(itemKey);
               const isSelected =
-                (inspectorTab === 'labels' || timelineFocus === 'label') &&
-                (selectedLabelId === lb.id || selectedLabelIds.includes(lb.id));
+                isMultiSelected ||
+                ((inspectorTab === 'labels' || timelineFocus === 'label') &&
+                  (selectedLabelId === lb.id || selectedLabelIds.includes(lb.id)));
               return (
                 <div
                   key={itemKey}

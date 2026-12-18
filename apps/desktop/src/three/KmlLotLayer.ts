@@ -197,7 +197,9 @@ export class KmlLotLayer {
       // red fill perimeter — eliminates all fill overshoot & undershoot at every angle/distance!
       // (Zero z-fighting because fillMesh has depthWrite: false and borderOccluderMesh sits -0.45m below.)
       const borderLift = 0.0;
-      const subLevels = useTerrainHoldout ? 2 : 0;
+      // 3 uniform 1-to-4 levels (8 segments per edge, ~7-12m interior resolution) matches the
+      // 96x96 DEM holdout grid so local convex hillside bumps never poke through long lot triangles!
+      const subLevels = useTerrainHoldout ? 3 : 0;
 
       const positions: number[] = [];
       for (const [a, b, c] of faces) {

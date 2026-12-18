@@ -118,6 +118,22 @@ jobs:
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract Release Notes from CHANGELOG.md
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          python3 - "$TAG" <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"(?ms)^## {re.escape(tag)}\b.*?(?=^## v|\Z)", text)
+          notes = m.group(0).strip() if m else f"## {tag}\n\nSee CHANGELOG.md for details."
+          open("release-notes.md", "w", encoding="utf-8").write(notes + "\n")
+          PY
+          cat release-notes.md
+
       - name: Download All Built Installers
         uses: actions/download-artifact@v4
         with:
@@ -129,5 +145,6 @@ jobs:
         with:
           draft: false
           prerelease: false
+          body_path: release-notes.md
           generate_release_notes: true
           files: release-assets/*

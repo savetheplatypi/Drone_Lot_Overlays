@@ -4,25 +4,24 @@
 
 **3D terrain-draped property boundaries & animated labels on 4K drone footage — in seconds, not hours.**
 
-**No After Effects camera tracking. No manual masking. Drop in a drone clip + KML/KMZ and export straight-alpha ProRes 4444 directly to DaVinci Resolve.**
+**No After Effects camera tracking. No manual masking. Drop in multiple drone clips + KML/KMZ files and batch-export straight-alpha ProRes 4444 + `.xml` timelines straight into DaVinci Resolve or Premiere Pro.**
 
-[![Release v1.0.0](https://img.shields.io/badge/release-v1.0.0-dc2626?style=for-the-badge)](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)
+[![Release v1.1.0](https://img.shields.io/badge/release-v1.1.0-dc2626?style=for-the-badge)](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)
 [![Windows](https://img.shields.io/badge/Windows-x64_.exe-0ea5e9?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-Apple_Silicon_%26_Intel_.dmg-1e293b?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)
-[![ProRes 4444 Alpha](https://img.shields.io/badge/Export-ProRes_4444_Straight_Alpha-10b981?style=for-the-badge)](#davinci-resolve-timecode-sync)
+[![ProRes 4444 + NLE XML](https://img.shields.io/badge/Export-ProRes_4444_%2B_NLE_.xml-10b981?style=for-the-badge)](#2-batch-export-queue--drag-and-drop-nle-xml-sync)
 [![Zero Install](https://img.shields.io/badge/Engine-Zero_Python_Install_Needed-6366f1?style=for-the-badge)](#download--install)
 
 <br>
 
 <img src="docs/screenshots/hero-viewport.jpg" width="100%" alt="Drone Lot Overlays 3D Viewport with terrain-draped KML boundaries, 3D tilted label, MapLibre satellite reference, and NLE timeline">
 
-#### ✨ v1.0.0 Highlights
+#### ✨ What's New in v1.1.0
 
-- **Instant 3D DJI Telemetry + Offline EGM96 Geoid Lock**: Decodes embedded DJI `djmd` protobuf (Mavic 4 Pro, Mavic 3, Air 3, Mini 4 Pro) and `.SRT` streams using 32-bit float 3-axis gimbal quaternions, monotonic PCHIP 60fps interpolation, and an offline worldwide **EGM96 geoid undulation model** so drone altitude matches USGS 3DEP / Terrarium terrain elevation out of the gate — with **3-frame satellite auto-calibration** and a full **GPS-constrained visual 3D SfM (`pycolmap`)** fallback for non-DJI footage.
-- **True 3D Mountain Terrain Draping & Ridge Occlusion**: Drapes multi-lot KML/KMZ polygons onto a shared `96×96` 3D DEM heightfield with watertight uniform triangle subdivision, WebGL stencil fill deduplication (zero darker overlap stripes), flush `0.0m` strokes, and an invisible 3D mountain depth occluder so far-side properties naturally tuck behind mountain ridges.
-- **Native 3D Animated Labels + KML Text Placemark Import**: Imports `<Point>` placemarks directly from your KMZ at exact GPS/DEM coordinates. Drag labels across mountainsides with **Clamp to Ground** 3D terrain raycasting, tilt cleanly up from the ground (`0° Flat → 90° Upright`, always level to the horizon), snap to cardinal directions (`N / E / S / W / Cam`), import `.ttf/.otf` fonts, duplicate styles in one click, and animate with **Underline Reveal**, **Slide Up**, or **Smooth Fade**.
-- **NLE Timeline & Direct Viewport Manipulation**: Drag lots or labels directly 1-to-1 in the 3D viewport, reorder mixed Lot & Label layers by pulling tracks up/down, trim Work Range with `I` / `O` and overlays with `[` / `]`, save/resume `.lotproj` projects at your exact playhead, and enjoy full `Ctrl+Z` / `Ctrl+Y` undo history.
-- **DaVinci Resolve Ready — ProRes 4444 Straight Alpha + Offset Timecode**: Exports `<clipname>_overlay.mov` in 10-bit/12-bit **Apple ProRes 4444 (`yuva444p10le`)**, QuickTime Animation (`qtrle`), baked Preview `.mp4`, or PNG sequence at exact source resolution and fractional frame rate (`60000/1001`) with **frame-accurate offset SMPTE timecode** for 1-click *Auto Align Clips → Based on Timecode*.
+- **Multi-File KML Media Bins & Drag-and-Drop**: Group multiple drone shots under shared KML/KMZ bins (and combine multiple KMLs in one `.lotproj`). Drag clips and `.kmz/.kml` files directly from Explorer/Finder with a prioritized background proxy + auto-tracking queue, live progress badges, click-to-rename bins, and right-click **Reveal in Explorer / Finder**.
+- **Batch Export Queue + Drag-and-Drop FCP7 `.xml` Sync**: `Shift`/`Ctrl`-select clips across bins and batch-render with shared codec settings while honoring each clip's own Work Range (`In–Out`). Check **Export `.xml`** to generate a linked DaVinci Resolve / Premiere Pro timeline (one named sequence per clip, Track 1 = original drone video, Track 2 = frame-synced straight-alpha overlay).
+- **Smart Shared Styles vs. Per-Clip Controls**: Lot & label styling stays synced across every shot in a KML bin (with cross-KML style matching and `Copy/Paste Style`), while camera tracking, Work Range, layer visibility, **lot animations**, and **label scale/orientation/placement** remain independent per clip—plus automatic camera-distance scaling so distant peaks stay crisp at `100%`.
+- **Upgraded NLE Timeline & Nadir (`-90°`) 3D Accuracy**: Slim draggable top gold Work Area bar, After Effects-style **Trim / Release** comp view, `Shift`/`Ctrl`-click & `Ctrl+A` timeline multi-select for batch `[` / `]` In/Out trimming, `Delete` key removal, singularity-free straight-down nadir alignment, denser DEM subdivision (`subLevels = 3`), unsaved-changes close protection, and Local Cache controls in Settings.
 
 Every release is tracked in the [Changelog](CHANGELOG.md).
 
@@ -34,29 +33,36 @@ Every release is tracked in the [Changelog](CHANGELOG.md).
 
 Traditional aerial real-estate boundary overlays require slow 3D camera tracking in After Effects, visually eyeballing distorted shapes from Google Earth, manually keyframing masks over hills, and waiting on massive renders.
 
-| Workflow Step | Manual After Effects + Google Earth | **Drone Lot Overlays v1.0** |
+| Workflow Step | Manual After Effects + Google Earth | **Drone Lot Overlays v1.1** |
 | :--- | :--- | :--- |
-| **Camera Tracking** | Slow 3D Camera Tracker (often fails on forests/mountains) | **Instant 3-axis DJI gimbal telemetry + EGM96 geoid lock** (+ `pycolmap` visual 3D fallback) |
-| **Lot Proportions** | Visually eyeballing masks from desktop Google Earth | **Exact surveyor KML/KMZ polygons** draped onto real 3D USGS 3DEP / Terrarium elevation |
-| **Ridge Occlusion** | Manual rotoscoping / animated matte masks | **Automatic 3D DEM terrain holdout** hides far-side boundaries behind ridges |
-| **3D Labels & Landmarks** | Manual 3D null placement per shot | **Direct KML `<Point>` import + Clamp-to-Ground 3D dragging** & level horizon tilt |
-| **NLE Sync** | Manual frame-by-frame alignment on Track 2 | **Auto-named `<clip>_overlay.mov` with offset SMPTE timecode** (1-click sync in Resolve) |
+| **Camera Tracking** | Slow 3D Camera Tracker (often fails on forests/mountains) | **Instant 3-axis DJI gimbal telemetry + EGM96 geoid lock + multi-angle 3D satellite calibration** (nadir & oblique, plus `pycolmap` visual 3D fallback) |
+| **Multi-Shot Projects** | Rebuild comps & styles separately for every drone clip | **KML-grouped Media Bins** — share styles across all shots while keeping per-clip tracking, Work Range, animations & label orientation |
+| **Lot Proportions & Occlusion** | Visually eyeballing masks & manual mountain rotoscoping | **Exact surveyor KML/KMZ polygons** draped onto `96×96` 3D USGS 3DEP / Terrarium elevation with automatic ridge occlusion |
+| **3D Labels & Landmarks** | Manual 3D null placement per shot | **Direct KML `<Point>` import**, Clamp-to-Ground 3D dragging, level horizon tilt & automatic camera-distance scaling |
+| **NLE Sync & Batch Delivery** | Manual frame-by-frame alignment on Track 2 per clip | **Multi-select Batch Export Queue + drag-and-drop `.xml`** (Track 1 source + Track 2 straight-alpha ProRes 4444 synced per sequence) |
 
 ---
 
 ## Interface & Key Features
 
 ### 1. 3D Animated Labels, Clamp-to-Ground & NLE Timeline
-Add **3D Callout Underlines** or **3D Ground Text** with custom `.ttf`/`.otf` fonts, animated reveals (`Underline Reveal`, `Slide Up`, `Smooth Fade`), 1-click duplicate, and **Clamp to Ground** terrain raycasting so labels hug the 3D hillside as you drag. Pull tracks vertically to mix and reorder Lots & Labels freely, drag edges to trim In/Out, or use After Effects-style `[` / `]` and `I` / `O` hotkeys.
+Auto-import `<Point>` placemarks from your KML/KMZ or add custom **3D Callout Underlines** and **3D Ground Text** with `.ttf`/`.otf` fonts, **Clamp to Ground** 3D terrain raycasting, **Auto-Scale by Camera Distance**, and per-clip scale/orientation. Pull tracks vertically to mix and reorder Lots & Labels, slide the slim gold Work Area bar, focus with **Trim / Release**, or hit `Ctrl+A` and `[` / `]` to batch-trim all tracks in one click.
 
 <img src="docs/screenshots/labels-timeline.jpg" width="100%" alt="3D Animated Labels inspector, Clamp-to-Ground controls, and NLE Work Range timeline">
 
 ---
 
-### 2. Direct-to-DaVinci Resolve Studio Sync (`ProRes 4444` Straight Alpha)
-Export either your trimmed **Work Range** (fastest render, with exact offset SMPTE timecode embedded) or the **Full Clip Length** (drop flush at Frame 0 with ultra-fast transparent frame skipping). Exported clips are automatically named `<clipname>_overlay.mov` with proportional 4K stroke rendering — in DaVinci Resolve, select the raw drone clip on Track 1 and the overlay on Track 2 → right-click → **Auto Align Clips → Based on Timecode**.
+### 2. Batch Export Queue & Drag-and-Drop NLE `.xml` Sync
+`Shift`/`Ctrl`-select clips in your KML Media Bins and queue them all at once with shared codec settings (**Apple ProRes 4444 Straight Alpha**, QuickTime Animation, Baked `.mp4` Preview, or PNG Sequence). Each clip honors its own trimmed Work Range (`In–Out`) and exports as `<clipname>_overlay.mov`. Enable **Export DaVinci Resolve / Premiere Pro Timeline (`.xml`)** to generate a single drag-and-drop FCP7 `.xml` with a separate named sequence per clip—Track 1 linked to the original drone clip and Track 2 frame-synced to the overlay.
 
-<img src="docs/screenshots/davinci-resolve-sync.jpg" width="100%" alt="Exported 4K ProRes 4444 alpha overlay synced on Track 2 in DaVinci Resolve Studio 21">
+<img src="docs/screenshots/batch-export.jpg" width="100%" alt="Batch Export Queue exporting multiple selected clips with per-clip Work Ranges and live progress">
+
+---
+
+### 3. Direct-to-DaVinci Resolve Studio Sync (`ProRes 4444` Straight Alpha)
+Drop the generated `.xml` straight into DaVinci Resolve or Premiere Pro—or drop `<clipname>_overlay.mov` onto Track 2 and use **Auto Align Clips → Based on Timecode** using the embedded offset SMPTE timecode.
+
+<img src="docs/screenshots/davinci-resolve-sync.jpg" width="100%" alt="Exported 4K ProRes 4444 alpha overlay synced on Track 2 in DaVinci Resolve Studio">
 
 ---
 
@@ -65,12 +71,12 @@ Export either your trimmed **Work Range** (fastest render, with exact offset SMP
 Standalone desktop installers bundle the **Electron UI**, the **compiled 3D Python engine**, the **offline EGM96 geoid model**, and **commercial-safe LGPL FFmpeg** — **no Python, CUDA toolkit, or FFmpeg installation required.**
 
 ### Windows (Windows 10 / 11 x64)
-1. Download **`Drone.Lot.Overlays.Setup.1.0.0.exe`** (installer) or **`Drone.Lot.Overlays.1.0.0.exe`** (zero-install portable) from the **[v1.0.0 Release](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)**.
+1. Download **`Drone.Lot.Overlays.Setup.1.1.0.exe`** (installer) or **`Drone.Lot.Overlays.1.1.0.exe`** (zero-install portable) from the **[Latest Release](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)**.
 2. Run the installer *(if Windows SmartScreen prompts on an unsigned build, click **More info → Run anyway**)*.
 3. Launch **Drone Lot Overlays** from your Desktop or Start Menu.
 
 ### macOS (Apple Silicon `arm64` & Intel `x64`)
-1. Download **`Drone.Lot.Overlays-1.0.0-arm64.dmg`** (M1/M2/M3/M4) or **`Drone.Lot.Overlays-1.0.0.dmg`** (Intel) from the **[v1.0.0 Release](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)**.
+1. Download **`Drone.Lot.Overlays-1.1.0-arm64.dmg`** (M1/M2/M3/M4) or **`Drone.Lot.Overlays-1.1.0.dmg`** (Intel) from the **[Latest Release](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)**.
 2. Open the `.dmg` and drag **Drone Lot Overlays** to **Applications**.
 3. On first launch (unsigned build), right-click the app → **Open** (or allow in *System Settings → Privacy & Security*).
 
@@ -78,10 +84,10 @@ Standalone desktop installers bundle the **Electron UI**, the **compiled 3D Pyth
 
 ## Quick 4-Step Workflow
 
-1. **Load Video (`1. Load Video`)** — Import any raw 4K/10-bit HEVC or H.264 drone clip (`.mp4` / `.mov`). Native 8-bit H.264 plays instantly; 10-bit HEVC generates a GPU-accelerated cached preview proxy.
-2. **Load KML/KMZ (`2. Load KML/KMZ`)** — Imports all property polygons and `<Point>` text placemarks, automatically draping them onto 3D elevation data and locking DJI 3-axis telemetry + 3-frame calibration.
-3. **Style, Label & Fine-Tune** — Drag the lot directly in the viewport if needed, add/duplicate 3D labels (or snap directly to imported KML placemarks), and trim your Work Range with `I` / `O`.
-4. **Export Alpha `.mov` (`4. Export Alpha .mov`)** — Export straight-alpha **Apple ProRes 4444** as `<clipname>_overlay.mov` and drop straight onto Track 2 in DaVinci Resolve, Premiere Pro, or After Effects.
+1. **Load Videos & KML/KMZ (`1. Load Videos` / `2. Add KML/KMZ` or Drag & Drop)** — Drop one or more drone clips and `.kmz`/`.kml` boundary files straight from Explorer/Finder into the Left Media Bins. The active clip builds its proxy, auto-tracks, and auto-plays while remaining clips process quietly in the background queue.
+2. **Auto-Track & Fine-Tune (`3. Auto-Track & Align`)** — DJI telemetry + multi-angle 3D satellite calibration locks automatically (both oblique and straight-down nadir angles); drag lots or labels directly in the 3D viewport to fine-tune.
+3. **Style, Animate & Trim** — Customize shared lot/label colors and typography across the KML bin while setting per-clip lot animations, label angles/scales, Work Range (`I` / `O` + **Trim / Release**), and batch In/Out (`Ctrl+A` + `[` / `]`).
+4. **Export (`4. Export`)** — Export a single clip or `Shift`/`Ctrl`-selected batch as straight-alpha **Apple ProRes 4444 (`.mov`)**, baked `.mp4`, or PNG sequence—with optional drag-and-drop **`.xml`** timelines for DaVinci Resolve and Premiere Pro.
 
 ---
 
@@ -93,15 +99,21 @@ Standalone desktop installers bundle the **Electron UI**, the **compiled 3D Pyth
 | Play / Pause from playhead | `Space` |
 | Step 1 frame / Jump 10 frames | `←` `→` / `Shift + ←` `→` |
 | Set Work Range In / Out | `I` / `O` |
-| Trim selected Lot or Label In / Out | `[` / `]` |
+| Slide Work Range horizontally | `Drag Top Gold Bar ← →` |
+| Trim selected Lot(s) / Label(s) In / Out | `[` / `]` |
+| Select all visible timeline tracks | `Ctrl + A` |
+| Multi-select timeline tracks or Media Bin clips | `Shift + Click` / `Ctrl + Click` |
+| Delete selected Lot(s) or Label(s) | `Delete` / `Backspace` |
 | Shift overlay timing / Reorder stacking layer | `Drag Clip ← →` / `Pull Clip ↑ ↓` |
 | Move 3D Lot or Label (Clamp to Ground) | `Click & Drag` in viewport |
 | Raise / lower Label hover height | `Ctrl + Drag` |
 | Scale active Lot or Label | `Shift + Drag` |
 | Rotate Lot Yaw / Label Cardinal Facing | `Alt + Drag` |
-| Save Project (preserves playhead & Work Range) | `Ctrl + S` |
+| Rename KML bin inline | `Click Bin Name` |
+| Reveal in Explorer / Finder or Batch Export | `Right-Click Clip / Bin` |
+| Save Project / New Project | `Ctrl + S` / `Ctrl + N` |
 | Undo / Redo | `Ctrl + Z` / `Ctrl + Y` |
-| Open Help & Shortcuts | `?` or `F1` |
+| Open Help, Disclaimers & Licenses | `?` or `F1` |
 
 </details>
 
@@ -127,6 +139,7 @@ npm run package:win   # Windows .exe (NSIS + Portable)
 npm run package:mac   # macOS .dmg (run on macOS)
 ```
 
-## Commercial-Safe Open-Source Architecture
+## Commercial-Safe Open-Source Architecture & Disclaimer
 
-Built exclusively on permissive / commercial-safe libraries (**MIT / Apache-2.0 / BSD-3-Clause / LGPL** — no GPL encoders, no non-commercial ML weights): Electron, React, Three.js, MapLibre GL JS, FastAPI, OpenCV, `pycolmap`, `egm96`, SciPy, and LGPL FFmpeg. See [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md) for full attributions.
+- **Illustration Purposes Only**: All lot boundaries, terrain overlays, and labels produced by Drone Lot Overlays are approximate visual representations for illustration and marketing only and are **not a legal land survey or replacement for a licensed surveyor**. Always remind clients to include an appropriate disclaimer on finished videos.
+- **Commercial-Safe Licenses**: Built exclusively on permissive / commercial-safe libraries (**MIT / Apache-2.0 / BSD-3-Clause / LGPL-2.1+** — no GPL encoders, no non-commercial ML weights): Electron, React, Three.js, MapLibre GL JS, FastAPI, OpenCV, `pycolmap`, `egm96`, SciPy, and LGPL FFmpeg. See [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md) for full attributions.

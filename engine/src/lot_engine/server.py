@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
 import subprocess
 import threading
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -213,7 +215,98 @@ def health() -> Dict[str, Any]:
         ff = find_ffmpeg_binary()
     except FileNotFoundError:
         ff = None
-    return {"ok": True, "version": "1.0.0", "ffmpeg": ff}
+    return {"ok": True, "version": "1.1.0", "ffmpeg": ff}
+
+
+def _get_cache_root() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache"))
+    d = base / "DroneLotOverlays"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _dir_stats(path: Path) -> Tuple[int, int]:
+    total_bytes = 0
+    count = 0
+    if not path.exists():
+        return 0, 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            fp = Path(root) / fn
+            try:
+                total_bytes += fp.stat().st_size
+                count += 1
+            except OSError:
+                pass
+    return total_bytes, count
+
+
+@app.get("/cache/info")
+def api_cache_info() -> Dict[str, Any]:
+    root = _get_cache_root()
+    proxy_bytes = 0
+    proxy_count = 0
+    for item in root.iterdir():
+        if item.is_file() and item.name.startswith("proxy_"):
+            try:
+                proxy_bytes += item.stat().st_size
+                proxy_count += 1
+            except OSError:
+                pass
+    sat_bytes, sat_count = _dir_stats(root / "sat_cache")
+    dem_bytes, dem_count = _dir_stats(root / "dem_cache")
+    return {
+        "cacheDir": str(root),
+        "totalBytes": proxy_bytes + sat_bytes + dem_bytes,
+        "proxyBytes": proxy_bytes,
+        "proxyCount": proxy_count,
+        "satBytes": sat_bytes,
+        "satCount": sat_count,
+        "demBytes": dem_bytes,
+        "demCount": dem_count,
+    }
+
+
+@app.post("/cache/clear")
+def api_cache_clear() -> Dict[str, Any]:
+    root = _get_cache_root()
+    cleared_bytes = 0
+    files_removed = 0
+    skipped_files = 0
+
+    for item in list(root.iterdir()):
+        if item.is_file() and item.name.startswith("proxy_"):
+            try:
+                sz = item.stat().st_size
+                item.unlink()
+                cleared_bytes += sz
+                files_removed += 1
+            except OSError:
+                skipped_files += 1
+        elif item.is_dir() and item.name in ("sat_cache", "dem_cache"):
+            for walk_root, _dirs, files in os.walk(item, topdown=False):
+                for fn in files:
+                    fp = Path(walk_root) / fn
+                    try:
+                        sz = fp.stat().st_size
+                        fp.unlink()
+                        cleared_bytes += sz
+                        files_removed += 1
+                    except OSError:
+                        skipped_files += 1
+                try:
+                    shutil.rmtree(walk_root, ignore_errors=True)
+                except OSError:
+                    pass
+
+    info = api_cache_info()
+    return {
+        "cacheDir": info["cacheDir"],
+        "clearedBytes": cleared_bytes,
+        "filesRemoved": files_removed,
+        "skippedFiles": skipped_files,
+        "remainingBytes": info["totalBytes"],
+    }
 
 
 @app.post("/probe")

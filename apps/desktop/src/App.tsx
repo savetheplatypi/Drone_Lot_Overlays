@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ChevronLeft,
+  ChevronRight,
   Compass,
   Download,
   FilePlus2,
@@ -8,8 +10,6 @@ import {
   HelpCircle,
   Layers,
   MapPin,
-  PanelRightClose,
-  PanelRightOpen,
   Redo2,
   Save,
   Settings,
@@ -23,13 +23,11 @@ import { buildLabelFromKmlPoint, computeCameraFacingYawDeg } from './utils/kmlLa
 import {
   autoCalibrateTrackWithProgress,
   checkEngineHealth,
-  fetchTelemetryPreview,
-  generatePreviewProxyWithProgress,
   parseKmlFile,
   pollTrackStatus,
-  probeVideoFile,
   startTrackingJob,
 } from './services/sidecarClient';
+import { clipQueueService, formatCalibrationSummary } from './services/clipQueueService';
 import { VideoViewport } from './components/VideoViewport';
 import { SatelliteAlignPane } from './components/SatelliteAlignPane';
 import { LotInspector } from './components/LotInspector';
@@ -38,6 +36,10 @@ import { TimelineBar } from './components/TimelineBar';
 import { ExportDialog } from './components/ExportDialog';
 import { HelpModal } from './components/HelpModal';
 import { SettingsModal } from './components/SettingsModal';
+import { extractDroppedPaths, MediaBinPanel } from './components/MediaBinPanel';
+import { ImportDropModal, type PendingVideoDrop } from './components/ImportDropModal';
+
+const BINS_ONBOARDED_KEY = 'dlo_bins_onboarded_v1';
 
 export const App: React.FC = () => {
   const {
@@ -45,6 +47,7 @@ export const App: React.FC = () => {
     undoStack,
     redoStack,
     projectFilePath,
+    hasUnsavedChanges,
     proxyLoading,
     proxyProgress,
     proxyMessage,
@@ -54,12 +57,13 @@ export const App: React.FC = () => {
     trackProgress,
     setProject,
     resetProject,
+    markProjectSaved,
     setProjectFilePath,
-    setSourceVideo,
-    setProxyVideoPath,
-    setProxyLoading,
-    setProxyProgress,
-    setKmlData,
+    createKmlBin,
+    ensureUnassignedBin,
+    addClipsToBin,
+    selectClip,
+    moveClipToBin,
     setCameraTrack,
     setInspectorTab,
     setTrackProgress,
@@ -75,8 +79,89 @@ export const App: React.FC = () => {
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [binWidth, setBinWidth] = useState(256);
+  const [binOpen, setBinOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(370);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [pendingDrop, setPendingDrop] = useState<PendingVideoDrop | null>(null);
+  const [viewportDragOver, setViewportDragOver] = useState(false);
+
+  useEffect(() => {
+    clipQueueService.setStatusListener((msg) => setStatusBanner(msg));
+    return () => clipQueueService.setStatusListener(null);
+  }, []);
+
+  // Automatically track unsaved project edits (ignoring playback ticks, proxy hydration, and pure clip switching)
+  useEffect(() => {
+    const unsub = useProjectStore.subscribe((state, prev) => {
+      if (state.cleanStateNonce !== prev.cleanStateNonce) return;
+      if (state.hasUnsavedChanges) return;
+
+      const projectMutated =
+        state.project !== prev.project ||
+        state.trimStartFrame !== prev.trimStartFrame ||
+        state.trimEndFrame !== prev.trimEndFrame ||
+        state.trimmedViewRange !== prev.trimmedViewRange;
+      if (!projectMutated) return;
+
+      const countClips = (bins?: typeof state.project.kmlBins) =>
+        (bins ?? []).reduce((sum, b) => sum + b.clips.length, 0);
+
+      const switchedViewOnly =
+        (state.project.activeClipId !== prev.project.activeClipId ||
+          state.project.activeBinId !== prev.project.activeBinId) &&
+        (state.project.kmlBins?.length ?? 0) === (prev.project.kmlBins?.length ?? 0) &&
+        countClips(state.project.kmlBins) === countClips(prev.project.kmlBins) &&
+        state.undoStack.length === prev.undoStack.length;
+      if (switchedViewOnly) return;
+
+      const hasContent = Boolean(
+        state.project.sourceVideo ||
+          state.project.lots.length > 0 ||
+          state.project.labels.length > 0 ||
+          (state.project.kmlBins && state.project.kmlBins.length > 0)
+      );
+      if (hasContent) {
+        state.setHasUnsavedChanges(true);
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Sync dirty state + project name to Electron main process for native Save/Don't Save/Cancel close prompt
+  useEffect(() => {
+    const label = projectFilePath
+      ? projectFilePath.split(/[\\/]/).pop() ?? project.name
+      : project.name;
+    window.lotDesktop?.setDirtyState(hasUnsavedChanges, label);
+  }, [hasUnsavedChanges, projectFilePath, project.name]);
+
+  // Listen for "Save" choice in Electron's native close confirmation dialog
+  useEffect(() => {
+    if (!window.lotDesktop?.onRequestSaveBeforeClose) return;
+    return window.lotDesktop.onRequestSaveBeforeClose(() => {
+      void (async () => {
+        const saved = await handleSaveProjectRef.current();
+        window.lotDesktop?.confirmCloseAfterSave(saved);
+      })();
+    });
+  }, []);
+
+  const handleStartBinResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = binWidth;
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      setBinWidth(Math.max(200, Math.min(420, startW + dx)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const handleStartSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -145,12 +230,37 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         setHelpOpen(false);
         setSettingsOpen(false);
+        setPendingDrop(null);
         return;
       }
 
       // Delete / Backspace removes the currently selected Lot(s) or Label(s) (Undoable with Ctrl+Z)
       if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace')) {
         const st = useProjectStore.getState();
+
+        // If multi-selected across timeline (mixed lots & labels), delete all selected timeline items cleanly
+        if (st.selectedTimelineKeys.length > 1) {
+          const validLotSet = new Set(st.project.lots.map((l) => l.id));
+          const validLabelSet = new Set(st.project.labels.map((lb) => lb.id));
+          const lotTargets = st.selectedTimelineKeys
+            .filter((k) => k.startsWith('lot:'))
+            .map((k) => k.slice(4))
+            .filter((id) => validLotSet.has(id));
+          const labelTargets = st.selectedTimelineKeys
+            .filter((k) => k.startsWith('label:'))
+            .map((k) => k.slice(6))
+            .filter((id) => validLabelSet.has(id));
+          if (lotTargets.length > 0 || labelTargets.length > 0) {
+            e.preventDefault();
+            if (labelTargets.length > 0) st.removeLabels(labelTargets);
+            if (lotTargets.length > 0) st.removeLots(lotTargets);
+            st.setSelectedTimelineKeys([]);
+            const total = lotTargets.length + labelTargets.length;
+            setStatusBanner(`Deleted ${total} selected track${total === 1 ? '' : 's'} (Ctrl+Z to undo)`);
+            return;
+          }
+        }
+
         const preferLabels =
           st.timelineFocus === 'label' ||
           (st.timelineFocus !== 'lot' && st.inspectorTab === 'labels');
@@ -238,6 +348,20 @@ export const App: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        const st = useProjectStore.getState();
+        if (st.project.lots.length > 0 || st.project.labels.length > 0) {
+          e.preventDefault();
+          const count = st.selectAllTimelineTracks();
+          if (count > 0) {
+            setStatusBanner(
+              `Selected all ${count} visible timeline track${count === 1 ? '' : 's'} (press [ or ] to set In/Out to playhead)`
+            );
+          }
+          return;
+        }
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void handleSaveProjectRef.current();
@@ -283,6 +407,29 @@ export const App: React.FC = () => {
           const isIn = e.key === '[';
           const f = st.currentFrame;
           const maxF = Math.max(1, st.project.sourceVideo.frameCount - 1);
+
+          // Batch trim ALL selected timeline tracks (Shift+Click / Ctrl+Click / Ctrl+A) in one atomic undoable step!
+          const validLotSet = new Set(st.project.lots.map((l) => l.id));
+          const validLabelSet = new Set(st.project.labels.map((lb) => lb.id));
+          const validTimelineKeys = st.selectedTimelineKeys.filter(
+            (k) =>
+              (k.startsWith('lot:') && validLotSet.has(k.slice(4))) ||
+              (k.startsWith('label:') && validLabelSet.has(k.slice(6)))
+          );
+          if (validTimelineKeys.length > 1) {
+            const count = st.trimTimelineKeysInOut(
+              validTimelineKeys,
+              isIn ? 'in' : 'out',
+              f,
+              maxF
+            );
+            if (count > 0) {
+              setStatusBanner(
+                `Set ${isIn ? 'In' : 'Out'} -> F${f} on ${count} selected tracks`
+              );
+            }
+            return;
+          }
 
           const activeLabel =
             (st.timelineFocus === 'label' || st.inspectorTab === 'labels') && st.selectedLabelId
@@ -341,239 +488,227 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const formatCalibrationSummary = (cal: {
-    applied?: boolean;
-    confidence?: number;
-    visualMatchCount?: number;
-    sampledFrames?: number[];
-    posOffsetEnu?: [number, number, number];
-    yprOffsetDeg?: [number, number, number];
-    intrinsics?: { fx: number; width: number };
-  }) => {
-    const off = cal.posOffsetEnu;
-    const ypr = cal.yprOffsetDeg;
-    if (cal.applied && off && ypr) {
-      const mmEq = cal.intrinsics
-        ? ` · ${((cal.intrinsics.fx / Math.max(1, cal.intrinsics.width)) * 36.0).toFixed(1)}mm`
-        : '';
-      const confPct = cal.confidence != null ? ` · ${Math.round(cal.confidence * 100)}% conf` : '';
-      return `Auto-calibrated across ${cal.sampledFrames?.length ?? 6} angles (${cal.visualMatchCount ?? 0} landmarks${confPct} · alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°${mmEq}) at 75% smoothing.`;
+  const enqueueAddedClips = (
+    binId: string,
+    videoPaths: string[],
+    activateFirst = true
+  ) => {
+    if (videoPaths.length === 0) return;
+    const { addedClips, activatedClipId } = addClipsToBin(binId, videoPaths, activateFirst);
+    if (addedClips.length > 0) {
+      clipQueueService.enqueueClips(
+        addedClips.map((c) => ({ binId, clipId: c.id })),
+        { prioritizeFirst: true, autoTrack: true, autostartIfActive: true }
+      );
+      setStatusBanner(
+        addedClips.length === 1
+          ? `Added "${addedClips[0].name}" — building preview & auto-aligning...`
+          : `Added ${addedClips.length} clips — processing active clip first, then ${addedClips.length - 1} in background queue...`
+      );
+    } else if (activatedClipId) {
+      clipQueueService.prioritizeClip(binId, activatedClipId, true);
+      setStatusBanner('Clip is already in this KML bin — selected it.');
     }
-    return 'Auto-aligned with 3-axis gimbal DJI telemetry (EGM96 geoid-locked, 75% smoothing). Drag lot directly to fine-tune.';
   };
 
-  const tryInstantTelemetryPreview = async (
-    videoPath: string,
-    originWgs84?: { lat: number; lon: number; altMeters: number } | null
+  const importKmlFiles = async (
+    kmlPaths: string[],
+    opts: { inheritStyleFromBinId?: string | null; accompanyingVideoPaths?: string[] } = {}
   ) => {
-    const sid = sessionIdRef.current;
-    try {
-      const prev = await fetchTelemetryPreview(videoPath, originWgs84);
-      if (sessionIdRef.current !== sid) return;
-      if (prev.available && prev.intrinsics && prev.frames && prev.frames.length > 0) {
-        setCameraTrack(
-          {
-            status: 'geo_aligned',
-            intrinsics: prev.intrinsics,
-            frames: prev.frames,
-            landmarks: [],
-            manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
-            smoothingStrength: 0.75,
+    if (kmlPaths.length === 0) return;
+    const { inheritStyleFromBinId = null, accompanyingVideoPaths = [] } = opts;
+
+    let lastCreatedBinId: string | null = null;
+    for (let i = 0; i < kmlPaths.length; i++) {
+      const kmlPath = kmlPaths[i];
+      setStatusBanner(
+        `Parsing KML/KMZ (${i + 1}/${kmlPaths.length}) & draping lot polygons onto 3D mountain elevation (DEM)...`
+      );
+      try {
+        const curState = useProjectStore.getState();
+        const parsed = await parseKmlFile(
+          kmlPath,
+          curState.project.mapSettings.demProvider,
+          curState.project.mapSettings.mapboxToken
+        );
+        const outFrame = curState.project.sourceVideo
+          ? Math.max(curState.trimEndFrame, curState.project.sourceVideo.frameCount - 1)
+          : 300;
+        const inFrame = 0;
+        const lots: LotFeature[] = parsed.lots.map((l) => ({
+          ...l,
+          animation: {
+            inFrame,
+            outFrame,
+            preset: 'fade',
+            transitionFrames: 24,
           },
-          null,
-          prev.originWgs84
+        }));
+        const kmlPts = parsed.points ?? [];
+        const facingYaw = computeCameraFacingYawDeg(
+          curState.project.cameraTrack?.frames,
+          curState.currentFrame
+        );
+        const autoLabels: AnimatedLabel[] = kmlPts.map((pt) =>
+          buildLabelFromKmlPoint(pt, lots, {
+            inFrame,
+            outFrame,
+            fps: curState.project.sourceVideo?.fps ?? 30,
+            facingYawDeg: facingYaw,
+          })
         );
 
-        // If KML lots are already loaded, automatically run adaptive multi-angle DJI + Satellite
-        // calibration right away with live percentage progress!
-        const st = useProjectStore.getState().project;
-        const primaryLot = st.lots.find((l) => l.visible) ?? st.lots[0];
-        if (primaryLot && st.sourceVideo) {
-          setTrackProgress({
-            active: true,
-            progress: 0.04,
-            message: 'DJI 3D Telemetry locked — starting multi-angle satellite auto-calibration...',
-          });
-          autoCalibrateTrackWithProgress(
-            {
-              videoPath,
-              originWgs84: originWgs84 ?? prev.originWgs84 ?? st.originWgs84,
-              lotVerticesWgs84: primaryLot.verticesWgs84,
-              startFrame: 0,
-              endFrame: Math.max(0, st.sourceVideo.frameCount - 1),
-              numSampleFrames: 16,
-              satelliteProvider: st.mapSettings.satelliteProvider,
-              demProvider: st.mapSettings.demProvider,
-              mapboxToken: st.mapSettings.mapboxToken,
-            },
-            (pct, msg) => {
-              if (sessionIdRef.current === sid) {
-                setTrackProgress({ active: true, progress: pct, message: msg });
-              }
-            },
-            () => sessionIdRef.current !== sid
-          )
-            .then((cal) => {
-              if (sessionIdRef.current !== sid) return;
-              if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
-                setCameraTrack(
-                  {
-                    status: 'geo_aligned',
-                    intrinsics: cal.intrinsics,
-                    frames: cal.frames,
-                    landmarks: cal.landmarks ?? [],
-                    manualNudge: { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1.0 },
-                    smoothingStrength: 0.75,
-                    reprojectionErrorPx: cal.reprojectionErrorPx ?? null,
-                  },
-                  null,
-                  cal.originWgs84
-                );
-                const summary = formatCalibrationSummary(cal);
-                setTrackProgress({ active: false, progress: 1, message: summary });
-                setStatusBanner(summary);
-                useProjectStore.getState().setIsPlaying(true);
-              } else {
-                setTrackProgress({ active: false, progress: 0, message: '' });
-              }
-            })
-            .catch(() => {
-              if (sessionIdRef.current !== sid) return;
-              setTrackProgress({ active: false, progress: 0, message: '' });
-              setStatusBanner(
-                'DJI 3D Telemetry locked at 75% smoothing. Drag the lot directly to fine-tune.'
-              );
-            });
-        } else {
-          setStatusBanner(
-            'DJI 3D Telemetry locked at 75% smoothing! Load a KML/KMZ to auto-align lots.'
+        const existingBins = curState.project.kmlBins ?? [];
+        const hasRealKmlAlready = existingBins.some(
+          (b) => b.kmlSourcePath !== null || b.lots.length > 0
+        );
+        const defaultStyleSource =
+          inheritStyleFromBinId !== undefined
+            ? inheritStyleFromBinId
+            : hasRealKmlAlready
+              ? existingBins.find(
+                  (b) =>
+                    b.id === curState.project.activeBinId &&
+                    (b.kmlSourcePath !== null || b.lots.length > 0)
+                )?.id ??
+                existingBins.find((b) => b.kmlSourcePath !== null || b.lots.length > 0)?.id ??
+                null
+              : null;
+
+        const { binId, movedClipIds } = createKmlBin({
+          kmlPath,
+          origin: parsed.originWgs84,
+          lots,
+          points: kmlPts,
+          autoLabels,
+          inheritStyleFromBinId: defaultStyleSource,
+          absorbUnassigned: !hasRealKmlAlready && i === 0,
+        });
+        lastCreatedBinId = binId;
+
+        setStatusBanner(
+          `Added KML bin with ${lots.length} lot(s)${autoLabels.length ? ` & ${autoLabels.length} KML label(s)` : ''}${defaultStyleSource ? ' (matched existing project styles)' : ''}.`
+        );
+
+        // If Unassigned clips were just adopted into this first KML bin, enqueue them for auto-alignment!
+        if (movedClipIds.length > 0) {
+          clipQueueService.enqueueClips(
+            movedClipIds.map((clipId) => ({ binId, clipId })),
+            { prioritizeFirst: true, autoTrack: true, autostartIfActive: true }
           );
         }
+      } catch (err) {
+        setStatusBanner(`KML Error: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch {
-      // Optional preview; ignore if clip has no DJI telemetry
+    }
+
+    if (lastCreatedBinId && accompanyingVideoPaths.length > 0) {
+      enqueueAddedClips(lastCreatedBinId, accompanyingVideoPaths, true);
     }
   };
 
-  const handleOpenVideo = async () => {
-    if (!window.lotDesktop) return;
-    const videoPath = await window.lotDesktop.openVideoDialog();
-    if (!videoPath) return;
-    const sid = ++sessionIdRef.current;
-    setStatusBanner('Probing video & building seek-friendly 60fps preview proxy...');
-    setProxyLoading(true);
-    setProxyProgress(0.01, 'Probing video metadata...');
-    try {
-      const meta = await probeVideoFile(videoPath);
-      if (sessionIdRef.current !== sid) return;
-      setSourceVideo(meta, null);
-
-      // Kick off instant DJI telemetry preview if KML is already loaded
-      const currOrigin = useProjectStore.getState().project.originWgs84;
-      if (meta.hasEmbeddedDjiTelemetry || meta.srtTelemetryPath) {
-        tryInstantTelemetryPreview(videoPath, currOrigin);
+  const handleIncomingVideos = (
+    targetBinId: string | null,
+    videoPaths: string[],
+    droppedDirectlyOnBin: boolean
+  ) => {
+    if (videoPaths.length === 0) return;
+    const st = useProjectStore.getState();
+    const bins = st.project.kmlBins ?? [];
+    const realKmlBins = bins.filter((b) => b.kmlSourcePath !== null || b.lots.length > 0);
+    const onboarded = (() => {
+      try {
+        return window.localStorage.getItem(BINS_ONBOARDED_KEY) === '1';
+      } catch {
+        return false;
       }
+    })();
 
-      // Skip proxy generation completely for browser-native 8-bit H.264 clips!
-      if (meta.isBrowserPlayable) {
-        setProxyVideoPath(videoPath);
-        setProxyLoading(false);
-        setStatusBanner(
-          meta.hasEmbeddedDjiTelemetry
-            ? 'Direct playback ready (zero proxy needed — DJI telemetry detected!)'
-            : 'Direct playback ready (zero proxy needed).'
-        );
-        return;
-      }
+    // Show smart KML picker + mini-walkthrough when:
+    // 1. No KML exists yet, OR
+    // 2. First time dropping/importing videos onto a project with KMLs, OR
+    // 3. Dropped onto empty space / viewport when 2+ KML bins exist
+    const shouldPrompt =
+      realKmlBins.length === 0 ||
+      !onboarded ||
+      (!droppedDirectlyOnBin && realKmlBins.length > 1);
 
-      // Generate GPU-accelerated zero-B-frame proxy with live percentage progress (cached on disk!)
-      generatePreviewProxyWithProgress(
-        videoPath,
-        (pct, msg) => {
-          if (sessionIdRef.current === sid) {
-            setProxyProgress(pct, msg);
-          }
-        },
-        () => sessionIdRef.current !== sid
-      )
-        .then((p) => {
-          if (sessionIdRef.current !== sid) return;
-          setProxyVideoPath(p.proxyPath);
-          setProxyLoading(false);
-          setStatusBanner(
-            meta.hasEmbeddedDjiTelemetry
-              ? p.cached
-                ? 'Loaded cached 60fps preview (DJI telemetry detected — instant 3D lot preview enabled!)'
-                : 'Smooth 60fps preview ready (DJI telemetry detected — instant 3D lot preview enabled!)'
-              : 'Smooth 60fps preview ready.'
-          );
-        })
-        .catch(() => {
-          if (sessionIdRef.current !== sid) return;
-          setProxyLoading(false);
-          setStatusBanner('Video loaded (proxy generation failed; check FFmpeg).');
-        });
-    } catch (err) {
-      if (sessionIdRef.current !== sid) return;
-      setProxyLoading(false);
-      setStatusBanner(`Failed to open video: ${err instanceof Error ? err.message : String(err)}`);
+    if (shouldPrompt) {
+      setPendingDrop({
+        videoPaths,
+        suggestedBinId: targetBinId,
+        isFirstTime: !onboarded,
+      });
+      return;
     }
+
+    const chosenBinId =
+      (targetBinId && bins.some((b) => b.id === targetBinId) ? targetBinId : null) ??
+      (st.project.activeBinId && realKmlBins.some((b) => b.id === st.project.activeBinId)
+        ? st.project.activeBinId
+        : realKmlBins[0].id);
+
+    enqueueAddedClips(chosenBinId, videoPaths, true);
+  };
+
+  const handleOpenVideos = async (targetBinId?: string | null) => {
+    if (!window.lotDesktop) return;
+    const paths = await window.lotDesktop.openVideosDialog();
+    if (!paths || paths.length === 0) return;
+    handleIncomingVideos(
+      targetBinId ?? useProjectStore.getState().project.activeBinId ?? null,
+      paths,
+      Boolean(targetBinId)
+    );
   };
 
   const handleOpenKml = async () => {
     if (!window.lotDesktop) return;
     const kmlPath = await window.lotDesktop.openKmlDialog();
     if (!kmlPath) return;
-    setStatusBanner('Parsing KML/KMZ & draping lot polygons onto 3D mountain elevation (DEM)...');
-    try {
-      const parsed = await parseKmlFile(
-        kmlPath,
-        project.mapSettings.demProvider,
-        project.mapSettings.mapboxToken
-      );
-      const outFrame = project.sourceVideo
-        ? Math.max(trimEndFrame, project.sourceVideo.frameCount - 1)
-        : 300;
-      const inFrame = 0;
-      const lots: LotFeature[] = parsed.lots.map((l) => ({
-        ...l,
-        animation: {
-          inFrame,
-          outFrame,
-          preset: 'fade',
-          transitionFrames: 24,
-        },
-      }));
-      const kmlPts = parsed.points ?? [];
-      const curState = useProjectStore.getState();
-      const facingYaw = computeCameraFacingYawDeg(
-        curState.project.cameraTrack?.frames,
-        curState.currentFrame
-      );
-      const autoLabels: AnimatedLabel[] = kmlPts.map((pt) =>
-        buildLabelFromKmlPoint(pt, lots, {
-          inFrame,
-          outFrame,
-          fps: project.sourceVideo?.fps ?? 30,
-          facingYawDeg: facingYaw,
-        })
-      );
-      setKmlData(kmlPath, parsed.originWgs84, lots, kmlPts, autoLabels);
-      setStatusBanner(
-        `Loaded ${lots.length} lot(s)${autoLabels.length ? ` & ${autoLabels.length} KML label(s)` : ''} draped onto 3D terrain elevation.`
-      );
+    const st = useProjectStore.getState();
+    const realBins = (st.project.kmlBins ?? []).filter(
+      (b) => b.kmlSourcePath !== null || b.lots.length > 0
+    );
+    const activeRealBin =
+      realBins.find((b) => b.id === st.project.activeBinId) ?? realBins[0] ?? null;
+    await importKmlFiles([kmlPath], {
+      inheritStyleFromBinId: activeRealBin?.id ?? null,
+    });
+  };
 
-      // If a DJI video is already loaded (and not visually SfM-tracked yet), snap instant telemetry preview!
-      const st = useProjectStore.getState().project;
-      if (
-        st.sourceVideo &&
-        (st.sourceVideo.hasEmbeddedDjiTelemetry || st.sourceVideo.srtTelemetryPath) &&
-        (!st.cameraTrack || !st.cameraTrack.sfmFrames?.length)
-      ) {
-        await tryInstantTelemetryPreview(st.sourceVideo.path, parsed.originWgs84);
+  const handleSelectClip = (binId: string, clipId: string) => {
+    selectClip(binId, clipId);
+    clipQueueService.prioritizeClip(binId, clipId, true);
+  };
+
+  const handleClipMoved = (clipId: string, fromBinId: string, toBinId: string) => {
+    const { moved, needsRetrack } = moveClipToBin(clipId, fromBinId, toBinId);
+    if (moved) {
+      const dstBin = (useProjectStore.getState().project.kmlBins ?? []).find(
+        (b) => b.id === toBinId
+      );
+      setStatusBanner(
+        needsRetrack
+          ? `Moved clip to "${dstBin?.name ?? 'KML Bin'}" — re-aligning against new KML...`
+          : `Moved clip to "${dstBin?.name ?? 'KML Bin'}".`
+      );
+      if (needsRetrack) {
+        clipQueueService.enqueueClips([{ binId: toBinId, clipId }], {
+          prioritizeFirst: true,
+          autoTrack: true,
+          autostartIfActive: true,
+        });
       }
-    } catch (err) {
-      setStatusBanner(`KML Error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const markBinsOnboardedIfRequested = (rememberDirect: boolean) => {
+    if (!rememberDirect) return;
+    try {
+      window.localStorage.setItem(BINS_ONBOARDED_KEY, '1');
+    } catch {
+      // Ignore storage errors
     }
   };
 
@@ -708,39 +843,38 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveProject = async () => {
-    if (!window.lotDesktop) return;
+  const handleSaveProject = async (): Promise<boolean> => {
+    if (!window.lotDesktop) return false;
     const st = useProjectStore.getState();
     const target =
       st.projectFilePath || (await window.lotDesktop.saveProjectDialog(`${st.project.name}.lotproj`));
-    if (!target) return;
-    const payload: LotProject = {
-      ...st.project,
-      savedFrame: st.currentFrame,
-      savedTrimStartFrame: st.trimStartFrame,
-      savedTrimEndFrame: st.trimEndFrame,
-      savedTrimmedViewRange: st.trimmedViewRange,
-    };
+    if (!target) return false;
+    const payload: LotProject = st.getSnapshotForSave();
     await window.lotDesktop.writeJsonFile(target, payload);
     setProjectFilePath(target);
-    setStatusBanner(`Project saved to ${target} (at F${st.currentFrame})`);
+    markProjectSaved();
+    const totalClips = (payload.kmlBins ?? []).reduce((sum, b) => sum + b.clips.length, 0);
+    const totalBins = (payload.kmlBins ?? []).length;
+    setStatusBanner(
+      `Project saved to ${target} (${totalBins} bin${totalBins === 1 ? '' : 's'}, ${totalClips} clip${totalClips === 1 ? '' : 's'})`
+    );
+    return true;
   };
   const handleSaveProjectRef = React.useRef(handleSaveProject);
   handleSaveProjectRef.current = handleSaveProject;
 
   const handleNewProject = () => {
     const st = useProjectStore.getState();
-    const hasContent = Boolean(
-      st.project.sourceVideo || st.project.lots.length > 0 || st.project.labels.length > 0
-    );
     if (
-      hasContent &&
-      !window.confirm('Start a new blank project? Any unsaved changes will be cleared.')
+      st.hasUnsavedChanges &&
+      !window.confirm('You have unsaved changes. Start a new blank project and discard them?')
     ) {
       return;
     }
     sessionIdRef.current += 1;
+    clipQueueService.invalidateSession();
     resetProject();
+    setPendingDrop(null);
     setExportOpen(false);
     setStatusBanner(null);
   };
@@ -749,32 +883,20 @@ export const App: React.FC = () => {
 
   const handleOpenProject = async () => {
     if (!window.lotDesktop) return;
+    const st = useProjectStore.getState();
+    if (
+      st.hasUnsavedChanges &&
+      !window.confirm('You have unsaved changes. Open another project and discard them?')
+    ) {
+      return;
+    }
     const file = await window.lotDesktop.openProjectDialog();
     if (!file) return;
     const sid = ++sessionIdRef.current;
+    clipQueueService.invalidateSession();
     const loaded = (await window.lotDesktop.readJsonFile(file)) as LotProject;
     setProject(loaded, file);
-    if (loaded.sourceVideo?.path) {
-      setProxyLoading(true);
-      setProxyProgress(0.02, 'Loading 60fps preview proxy...');
-      generatePreviewProxyWithProgress(
-        loaded.sourceVideo.path,
-        (pct, msg) => {
-          if (sessionIdRef.current === sid) {
-            setProxyProgress(pct, msg);
-          }
-        },
-        () => sessionIdRef.current !== sid
-      )
-        .then((p) => {
-          if (sessionIdRef.current !== sid) return;
-          setProxyVideoPath(p.proxyPath);
-          setProxyLoading(false);
-        })
-        .catch(() => {
-          if (sessionIdRef.current === sid) setProxyLoading(false);
-        });
-    }
+    clipQueueService.hydrateOpenedProject();
     if (loaded.kmlSourcePath && (!loaded.kmlPoints || loaded.kmlPoints.length === 0)) {
       parseKmlFile(
         loaded.kmlSourcePath,
@@ -791,8 +913,23 @@ export const App: React.FC = () => {
     setStatusBanner(`Opened project ${file}`);
   };
 
+  const hasAnyTrackedClip = Boolean(
+    (project.sourceVideo && project.cameraTrack?.frames?.length) ||
+      (project.kmlBins ?? []).some((b) =>
+        b.clips.some((c) => Boolean(c.sourceVideo && c.cameraTrack?.frames?.length))
+      )
+  );
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0e1015] text-slate-100 overflow-hidden">
+    <div
+      className="h-screen w-screen flex flex-col bg-[#0e1015] text-slate-100 overflow-hidden"
+      onDragOver={(e) => {
+        e.preventDefault();
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+      }}
+    >
       {/* Top Workflow Toolbar */}
       <header className="h-12 px-3 bg-[#14171d] border-b border-border flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5">
@@ -815,13 +952,14 @@ export const App: React.FC = () => {
         {/* Core 4-Step Pipeline Buttons */}
         <div className="flex items-center gap-2 text-xs">
           <button
-            disabled={!engineOnline || proxyLoading}
-            onClick={handleOpenVideo}
+            disabled={!engineOnline}
+            onClick={() => handleOpenVideos()}
             className={`relative overflow-hidden flex items-center gap-1.5 px-3 py-1.5 rounded border font-medium transition ${
               proxyLoading
                 ? 'bg-sky-950/70 border-sky-500/60 text-sky-100'
                 : 'bg-surface border-border hover:bg-slate-700 disabled:opacity-40'
             }`}
+            title="Import one or more drone video clips (or drag & drop from Explorer/Finder)"
           >
             {proxyLoading && (
               <span
@@ -831,7 +969,7 @@ export const App: React.FC = () => {
             )}
             <Film className="w-3.5 h-3.5 text-sky-400 relative z-10" />
             <span className="relative z-10">
-              {proxyLoading ? `Proxy ${Math.round(proxyProgress * 100)}%` : '1. Load Video'}
+              {proxyLoading ? `Proxy ${Math.round(proxyProgress * 100)}%` : '1. Load Videos'}
             </span>
           </button>
 
@@ -839,9 +977,10 @@ export const App: React.FC = () => {
             disabled={!engineOnline}
             onClick={handleOpenKml}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface border border-border hover:bg-slate-700 disabled:opacity-40 font-medium"
+            title="Load a KML or KMZ lot boundary file as a new bin in this project"
           >
             <MapPin className="w-3.5 h-3.5 text-emerald-400" />
-            2. Load KML/KMZ
+            2. Add KML/KMZ
           </button>
 
           <button
@@ -856,12 +995,13 @@ export const App: React.FC = () => {
           </button>
 
           <button
-            disabled={!project.sourceVideo || !project.cameraTrack}
+            disabled={!hasAnyTrackedClip}
             onClick={() => setExportOpen(true)}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-red-600 hover:bg-red-500 disabled:bg-slate-700 disabled:text-slate-400 text-white font-semibold"
+            title="Export Alpha .mov, Baked Preview .mp4, PNG Sequence, or Batch Queue"
           >
             <Download className="w-3.5 h-3.5" />
-            4. Export Alpha .mov
+            4. Export
           </button>
         </div>
 
@@ -898,11 +1038,18 @@ export const App: React.FC = () => {
             <FolderOpen className="w-4 h-4" />
           </button>
           <button
-            onClick={handleSaveProject}
-            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
-            title="Save .lotproj"
+            onClick={() => void handleSaveProject()}
+            className={`relative p-1.5 rounded border transition ${
+              hasUnsavedChanges
+                ? 'bg-amber-500/15 border-amber-400/60 hover:bg-amber-500/25 text-amber-200'
+                : 'bg-surface border-border hover:bg-slate-700 text-slate-300'
+            }`}
+            title={hasUnsavedChanges ? 'Save .lotproj (unsaved changes · Ctrl+S)' : 'Save .lotproj (Ctrl+S)'}
           >
             <Save className="w-4 h-4" />
+            {hasUnsavedChanges && (
+              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 ring-2 ring-[#14171d]" />
+            )}
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
@@ -914,20 +1061,9 @@ export const App: React.FC = () => {
           <button
             onClick={() => setHelpOpen(true)}
             className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
-            title="Help & Keyboard Shortcuts (?)"
+            title="Help, Disclaimers, Licenses & Shortcuts (?)"
           >
             <HelpCircle className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => setSidebarOpen((v) => !v)}
-            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
-            title={sidebarOpen ? 'Hide Right Panel' : 'Show Right Panel'}
-          >
-            {sidebarOpen ? (
-              <PanelRightClose className="w-4 h-4" />
-            ) : (
-              <PanelRightOpen className="w-4 h-4" />
-            )}
           </button>
         </div>
       </header>
@@ -957,21 +1093,151 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Split Workspace: Left Viewport + Resizable Right Inspector */}
+      {/* Main Split Workspace: [Left Media Bin + Center Viewport over Full-Width Timeline] + [Right Inspector] */}
       <div className="flex-1 flex min-h-0">
         <div className="flex-1 flex flex-col min-w-0">
-          <VideoViewport />
+          <div className="flex-1 flex min-h-0">
+            {binOpen ? (
+              <>
+                <MediaBinPanel
+                  width={binWidth}
+                  engineOnline={engineOnline}
+                  onImportVideos={handleIncomingVideos}
+                  onImportKmlPaths={(kmlPaths, videoPaths) => {
+                    void importKmlFiles(kmlPaths, { accompanyingVideoPaths: videoPaths });
+                  }}
+                  onBrowseVideos={(targetBinId) => {
+                    void handleOpenVideos(targetBinId);
+                  }}
+                  onBrowseKml={() => {
+                    void handleOpenKml();
+                  }}
+                  onSelectClip={handleSelectClip}
+                  onClipMoved={handleClipMoved}
+                  onExportSelected={() => setExportOpen(true)}
+                />
+                {/* Draggable Vertical Splitter Handle + Hover Collapse Arrow for Left Media Bin */}
+                <div
+                  onPointerDown={handleStartBinResize}
+                  title="Drag left/right to resize Media Bins (click arrow to collapse)"
+                  className="relative w-2 shrink-0 bg-[#14171d] hover:bg-emerald-500/45 active:bg-emerald-500/80 border-r border-border cursor-col-resize transition-colors flex items-center justify-center group z-20"
+                >
+                  <div className="w-0.5 h-10 rounded-full bg-slate-600 group-hover:opacity-0 transition-opacity" />
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setBinOpen(false);
+                    }}
+                    title="Hide Media Bins"
+                    className="absolute left-1/2 -translate-x-1/2 w-5 h-10 rounded-md bg-[#181d28] border border-emerald-400/65 hover:bg-emerald-600 hover:border-emerald-300 text-slate-200 hover:text-white shadow-lg flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </>
+            ) : (
+              /* Slim Hover Strip to Expand Collapsed Left Media Bin */
+              <div
+                onClick={() => setBinOpen(true)}
+                title="Show Media Bins"
+                className="relative w-2 shrink-0 bg-[#12151c] hover:bg-emerald-500/20 border-r border-border/60 transition-colors flex items-center justify-center group z-20 cursor-pointer"
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBinOpen(true);
+                  }}
+                  title="Show Media Bins"
+                  className="absolute left-0 w-5 h-11 rounded-r-md bg-[#181d28]/95 border border-l-0 border-slate-600/80 group-hover:border-emerald-400/70 group-hover:bg-emerald-600 text-slate-300 group-hover:text-white shadow-lg flex items-center justify-center opacity-20 group-hover:opacity-100 focus:opacity-100 transition-all cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Center Viewport with Drag-and-Drop Overlay Support */}
+            <div
+              className={`flex-1 flex min-w-0 min-h-0 relative ${
+                viewportDragOver ? 'ring-2 ring-inset ring-emerald-400/80' : ''
+              }`}
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes('Files')) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setViewportDragOver(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setViewportDragOver(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setViewportDragOver(false);
+                if (!engineOnline) return;
+                const { videoPaths, kmlPaths } = extractDroppedPaths(e.dataTransfer);
+                if (kmlPaths.length > 0) {
+                  void importKmlFiles(kmlPaths, { accompanyingVideoPaths: videoPaths });
+                } else if (videoPaths.length > 0) {
+                  handleIncomingVideos(project.activeBinId ?? null, videoPaths, false);
+                }
+              }}
+            >
+              <VideoViewport />
+              {viewportDragOver && (
+                <div className="absolute inset-3 z-40 pointer-events-none rounded-xl border-2 border-dashed border-emerald-400 bg-emerald-950/55 backdrop-blur-[1px] flex items-center justify-center">
+                  <div className="px-4 py-2.5 rounded-lg bg-[#12151c]/95 border border-emerald-400/60 text-emerald-100 text-xs font-semibold shadow-xl">
+                    Drop drone video(s) or KML/KMZ files to import into project
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
           <TimelineBar />
         </div>
 
-        {/* Draggable Vertical Splitter Handle */}
-        {sidebarOpen && (
+        {/* Draggable Vertical Splitter Handle + Hover Collapse/Expand Arrow for Right Inspector */}
+        {sidebarOpen ? (
           <div
             onPointerDown={handleStartSidebarResize}
-            title="Drag left/right to resize Inspector & Satellite Map"
-            className="w-1.5 shrink-0 bg-[#14171d] hover:bg-red-500/70 active:bg-red-500 border-l border-border cursor-col-resize transition-colors flex items-center justify-center group"
+            title="Drag left/right to resize Inspector & Satellite Map (click arrow to collapse)"
+            className="relative w-2 shrink-0 bg-[#14171d] hover:bg-red-500/45 active:bg-red-500/80 border-l border-border cursor-col-resize transition-colors flex items-center justify-center group z-20"
           >
-            <div className="w-0.5 h-10 rounded-full bg-slate-600 group-hover:bg-white/80" />
+            <div className="w-0.5 h-10 rounded-full bg-slate-600 group-hover:opacity-0 transition-opacity" />
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSidebarOpen(false);
+              }}
+              title="Hide Right Inspector"
+              className="absolute left-1/2 -translate-x-1/2 w-5 h-10 rounded-md bg-[#181d28] border border-red-400/65 hover:bg-red-600 hover:border-red-300 text-slate-200 hover:text-white shadow-lg flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <div
+            onClick={() => setSidebarOpen(true)}
+            title="Show Right Inspector"
+            className="relative w-2 shrink-0 bg-[#12151c] hover:bg-red-500/20 border-l border-border/60 transition-colors flex items-center justify-center group z-20 cursor-pointer"
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setSidebarOpen(true);
+              }}
+              title="Show Right Inspector"
+              className="absolute right-0 w-5 h-11 rounded-l-md bg-[#181d28]/95 border border-r-0 border-slate-600/80 group-hover:border-red-400/70 group-hover:bg-red-600 text-slate-300 group-hover:text-white shadow-lg flex items-center justify-center opacity-20 group-hover:opacity-100 focus:opacity-100 transition-all cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -1015,6 +1281,39 @@ export const App: React.FC = () => {
         )}
       </div>
 
+      <ImportDropModal
+        pending={pendingDrop}
+        bins={project.kmlBins ?? []}
+        activeBinId={project.activeBinId ?? null}
+        onCancel={() => setPendingDrop(null)}
+        onAssignExistingBin={(binId, rememberDirect) => {
+          if (!pendingDrop) return;
+          markBinsOnboardedIfRequested(rememberDirect);
+          const paths = pendingDrop.videoPaths;
+          setPendingDrop(null);
+          enqueueAddedClips(binId, paths, true);
+        }}
+        onLoadNewKml={async (inheritStyleFromBinId, rememberDirect) => {
+          if (!pendingDrop || !window.lotDesktop) return;
+          const kmlPath = await window.lotDesktop.openKmlDialog();
+          if (!kmlPath) return;
+          markBinsOnboardedIfRequested(rememberDirect);
+          const paths = pendingDrop.videoPaths;
+          setPendingDrop(null);
+          await importKmlFiles([kmlPath], {
+            inheritStyleFromBinId,
+            accompanyingVideoPaths: paths,
+          });
+        }}
+        onAssignUnassigned={(rememberDirect) => {
+          if (!pendingDrop) return;
+          markBinsOnboardedIfRequested(rememberDirect);
+          const paths = pendingDrop.videoPaths;
+          setPendingDrop(null);
+          const unBinId = ensureUnassignedBin();
+          enqueueAddedClips(unBinId, paths, true);
+        }}
+      />
       <ExportDialog open={exportOpen} onClose={() => setExportOpen(false)} />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />

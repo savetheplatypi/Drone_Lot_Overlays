@@ -175,8 +175,58 @@ export interface MapProviderSettings {
   customSatelliteUrl?: string;
 }
 
+export interface ClipLayerOverride {
+  visible: boolean;
+  inFrame: number;
+  outFrame: number;
+}
+
+export interface ClipLotOverride extends ClipLayerOverride {
+  animationPreset?: LotAnimationPreset;
+  transitionFrames?: number;
+}
+
+export interface ClipLabelOverride extends ClipLayerOverride {
+  scale?: number;
+  rotationDeg?: number;
+  pitchDeg?: number;
+  rollDeg?: number;
+  anchorEnu?: [number, number, number];
+  offsetEnu?: [number, number, number];
+}
+
+export interface ProjectClip {
+  id: string;
+  name: string;
+  videoPath: string;
+  sourceVideo: SourceVideoMeta | null;
+  cameraTrack: CameraTrackData | null;
+  savedFrame: number;
+  trimStartFrame: number;
+  trimEndFrame: number;
+  trimmedViewRange?: { start: number; end: number } | null;
+  timelineOrder?: string[];
+  /** Per-clip visibility, In/Out timing & animation preset/duration keyed by lotId */
+  lotOverrides: Record<string, ClipLotOverride>;
+  /** Per-clip visibility, In/Out timing, scale & 3D orientation/placement keyed by labelId */
+  labelOverrides: Record<string, ClipLabelOverride>;
+}
+
+export interface KmlBin {
+  id: string;
+  name: string;
+  /** Null only for the temporary "Unassigned" bin when videos are imported before any KML */
+  kmlSourcePath: string | null;
+  originWgs84: Wgs84Origin | null;
+  lots: LotFeature[];
+  labels: AnimatedLabel[];
+  kmlPoints: KmlPointFeature[];
+  kmlLotsBackup?: LotFeature[];
+  clips: ProjectClip[];
+}
+
 export interface LotProject {
-  version: '1.0';
+  version: '1.0' | '1.1';
   name: string;
   cameraMode: CameraMode;
   originWgs84: Wgs84Origin | null;
@@ -195,5 +245,9 @@ export interface LotProject {
   savedTrimEndFrame?: number;
   /** Optional saved "Trim Comp to Work Area" view window */
   savedTrimmedViewRange?: { start: number; end: number } | null;
+  /** Multi-KML / Multi-Clip workspace bins (v1.1+) */
+  kmlBins?: KmlBin[];
+  activeBinId?: string | null;
+  activeClipId?: string | null;
   mapSettings: MapProviderSettings;
 }
