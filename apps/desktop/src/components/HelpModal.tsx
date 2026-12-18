@@ -306,6 +306,18 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose }) => {
 
           {activeTab === 'licenses' && (
             <div className="space-y-3">
+              <div className="p-3.5 rounded-lg bg-emerald-500/10 border border-emerald-400/35 space-y-1.5 text-[11px]">
+                <div className="font-semibold text-emerald-200">
+                  Drone Lot Overlays — GNU GPL v3.0
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  <b>Drone Lot Overlays</b> is free, open-source software licensed under the{' '}
+                  <b>GNU General Public License v3.0 (GPL-3.0)</b>. See the{' '}
+                  <code className="text-emerald-200">LICENSE</code> file in the repository for full
+                  terms.
+                </p>
+              </div>
+
               <div className="p-3.5 rounded-lg bg-sky-500/10 border border-sky-400/35 space-y-1.5 text-[11px]">
                 <div className="font-semibold text-sky-200">
                   FFmpeg LGPL v2.1+ License Notice

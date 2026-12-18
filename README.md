@@ -10,6 +10,7 @@
 [![Windows](https://img.shields.io/badge/Windows-x64_.exe-0ea5e9?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-Apple_Silicon_%26_Intel_.dmg-1e293b?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/savetheplatypi/Drone_Lot_Overlays/releases/latest)
 [![ProRes 4444 + NLE XML](https://img.shields.io/badge/Export-ProRes_4444_%2B_NLE_.xml-10b981?style=for-the-badge)](#2-batch-export-queue--drag-and-drop-nle-xml-sync)
+[![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 [![Zero Install](https://img.shields.io/badge/Engine-Zero_Python_Install_Needed-6366f1?style=for-the-badge)](#download--install)
 
 <br>
@@ -139,7 +140,8 @@ npm run package:win   # Windows .exe (NSIS + Portable)
 npm run package:mac   # macOS .dmg (run on macOS)
 ```
 
-## Commercial-Safe Open-Source Architecture & Disclaimer
+## License & Disclaimer
 
+- **License**: **Drone Lot Overlays** is open-source software licensed under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**.
 - **Illustration Purposes Only**: All lot boundaries, terrain overlays, and labels produced by Drone Lot Overlays are approximate visual representations for illustration and marketing only and are **not a legal land survey or replacement for a licensed surveyor**. Always remind clients to include an appropriate disclaimer on finished videos.
-- **Commercial-Safe Licenses**: Built exclusively on permissive / commercial-safe libraries (**MIT / Apache-2.0 / BSD-3-Clause / LGPL-2.1+** — no GPL encoders, no non-commercial ML weights): Electron, React, Three.js, MapLibre GL JS, FastAPI, OpenCV, `pycolmap`, `egm96`, SciPy, and LGPL FFmpeg. See [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md) for full attributions.
+- **Third-Party Libraries**: Built on Electron, React, Three.js, MapLibre GL JS, FastAPI, OpenCV, `pycolmap`, `egm96`, SciPy, and LGPL FFmpeg. See [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md) for full attributions.

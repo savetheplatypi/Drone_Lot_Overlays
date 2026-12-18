@@ -1,6 +1,7 @@
 {
   "name": "drone-lot-overlays",
-  "version": "0.1.0",
+  "version": "1.1.0",
+  "license": "GPL-3.0-only",
   "private": true,
   "description": "Fast GPU-accelerated 3D drone camera tracking, 3D DEM KML lot overlays, animated labels, and straight-alpha ProRes 4444 .mov export.",
   "scripts": {

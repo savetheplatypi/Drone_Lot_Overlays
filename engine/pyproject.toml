@@ -4,8 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lot-engine"
-version = "1.0.0"
-description = "Commercial-safe local 3D drone tracking, DEM KML draping, and alpha .mov export engine"
+version = "1.1.0"
+license = { text = "GPL-3.0-only" }
+description = "Local 3D drone tracking, DEM KML draping, and alpha .mov export engine"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
