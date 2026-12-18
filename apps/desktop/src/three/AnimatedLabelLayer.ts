@@ -189,6 +189,7 @@ export class AnimatedLabelLayer {
       });
 
       const mesh = new THREE.Mesh(geom, mat);
+      mesh.visible = label.visible !== false;
       // High renderOrder guarantees labels ALWAYS render cleanly ON TOP of red fills & white borders;
       // top label in timeline (index 0) gets the highest renderOrder so it draws on top!
       mesh.renderOrder = 100 + (labels.length - 1 - idx);
@@ -238,6 +239,12 @@ export class AnimatedLabelLayer {
       const entry = this.planeMeshes.get(label.id);
       if (!entry) continue;
       entry.mesh.renderOrder = 100 + (labels.length - 1 - idx);
+
+      if (label.visible === false) {
+        entry.mesh.visible = false;
+        entry.mat.opacity = 0;
+        continue;
+      }
 
       const factor = computeAnimationFactor(
         frameIndex,

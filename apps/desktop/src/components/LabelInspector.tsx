@@ -1,43 +1,25 @@
 import React, { useState } from 'react';
-import * as THREE from 'three';
-import { ChevronDown, ChevronRight, Compass, Copy, MapPin, Plus, Trash2, Type, Upload } from 'lucide-react';
+import {
+  ClipboardCheck,
+  ClipboardCopy,
+  ClipboardPaste,
+  Compass,
+  Copy,
+  Eye,
+  EyeOff,
+  MapPin,
+  Plus,
+  Trash2,
+  Type,
+  Upload,
+} from 'lucide-react';
 import type {
   AnimatedLabel,
-  KmlPointFeature,
   LabelAnimationPreset,
   LabelMode,
 } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
-
-/**
- * Compute the exact world-Z yaw angle (degrees) so a 3D Ground Text label faces
- * the drone camera horizontally and stays 100% level as you tilt it up from the ground.
- */
-function computeCameraFacingYawDeg(
-  frames: Array<{ frameIndex: number; quaternionEnu: [number, number, number, number] }> | undefined,
-  currentFrame: number
-): number {
-  if (!frames || frames.length === 0) return 0;
-  let best = frames[0];
-  let bestDiff = Math.abs(best.frameIndex - currentFrame);
-  for (let i = 1; i < frames.length; i++) {
-    const d = Math.abs(frames[i].frameIndex - currentFrame);
-    if (d < bestDiff) {
-      best = frames[i];
-      bestDiff = d;
-    }
-  }
-  const q = new THREE.Quaternion(
-    best.quaternionEnu[0],
-    best.quaternionEnu[1],
-    best.quaternionEnu[2],
-    best.quaternionEnu[3]
-  );
-  // Three.js camera looks down local -Z; transform to world ENU (+X East, +Y North, +Z Up)
-  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
-  if (fwd.x * fwd.x + fwd.y * fwd.y < 1e-6) return 0;
-  return Math.round(THREE.MathUtils.radToDeg(Math.atan2(-fwd.x, fwd.y)));
-}
+import { buildLabelFromKmlPoint, computeCameraFacingYawDeg } from '../utils/kmlLabels';
 
 export const LabelInspector: React.FC = () => {
   const {
@@ -48,68 +30,59 @@ export const LabelInspector: React.FC = () => {
     trimStartFrame,
     trimEndFrame,
     availableFonts,
+    copiedLabelStyle,
     selectLabel,
     addLabel,
     duplicateLabel,
+    copyLabelStyle,
+    pasteLabelStyle,
     updateLabel,
     updateLabelAnimation,
     removeLabel,
     addAvailableFont,
   } = useProjectStore();
 
-  const selectedLot = project.lots.find((l) => l.id === selectedLotId) ?? project.lots[0] ?? null;
+  const [justCopiedId, setJustCopiedId] = useState<string | null>(null);
+  const [justPastedId, setJustPastedId] = useState<string | null>(null);
+
   const selectedLabel =
     project.labels.find((lb) => lb.id === selectedLabelId) ?? project.labels[0] ?? null;
+  const linkedLot = selectedLabel?.lotId
+    ? project.lots.find((l) => l.id === selectedLabel.lotId) ?? null
+    : null;
+  const selectedLot =
+    linkedLot ?? project.lots.find((l) => l.id === selectedLotId) ?? project.lots[0] ?? null;
   const kmlPoints = project.kmlPoints ?? [];
-  const [showKmlPoints, setShowKmlPoints] = useState(true);
 
-  const createLabelFromKmlPoint = (pt: KmlPointFeature) => {
+  const handleCopyStyle = (id: string) => {
+    copyLabelStyle(id);
+    setJustCopiedId(id);
+    window.setTimeout(() => setJustCopiedId((cur) => (cur === id ? null : cur)), 1400);
+  };
+
+  const handlePasteStyle = (id: string) => {
+    pasteLabelStyle(id);
+    setJustPastedId(id);
+    window.setTimeout(() => setJustPastedId((cur) => (cur === id ? null : cur)), 1200);
+  };
+
+  const handleRestoreKmlLabels = () => {
+    if (kmlPoints.length === 0) return;
     const facingYaw = computeCameraFacingYawDeg(project.cameraTrack?.frames, currentFrame);
-    // Distant mountain landmarks (e.g. Lone Peak 4km away) need larger world scale to stay readable
-    const distFromOrigin = Math.hypot(pt.enu[0], pt.enu[1]);
-    const smartScale =
-      distFromOrigin > 800
-        ? Math.min(8.0, Math.max(1.5, Number((distFromOrigin / 320).toFixed(1))))
-        : 1.0;
-
-    // Match parent lot if placemark sits closest to a specific lot
-    let nearestLotId: string | null = null;
-    let bestDist = 180;
-    for (const lot of project.lots) {
-      const d = Math.hypot(pt.enu[0] - lot.centroidEnu[0], pt.enu[1] - lot.centroidEnu[1]);
-      if (d < bestDist) {
-        bestDist = d;
-        nearestLotId = lot.id;
-      }
+    const maxF = project.sourceVideo ? Math.max(1, project.sourceVideo.frameCount - 1) : 300;
+    const existingNames = new Set(project.labels.map((lb) => lb.text));
+    const missing = kmlPoints.filter((pt) => !existingNames.has(pt.name));
+    const toAdd = missing.length > 0 ? missing : kmlPoints;
+    for (const pt of toAdd) {
+      addLabel(
+        buildLabelFromKmlPoint(pt, project.lots, {
+          inFrame: 0,
+          outFrame: maxF,
+          fps: project.sourceVideo?.fps ?? 30,
+          facingYawDeg: facingYaw,
+        })
+      );
     }
-
-    const newLabel: AnimatedLabel = {
-      id: `lbl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-      lotId: nearestLotId,
-      text: pt.name,
-      mode: 'callout_underline',
-      anchorEnu: [...pt.enu] as [number, number, number],
-      offsetEnu: [0, 0, distFromOrigin > 800 ? 35 : 6],
-      clampToGround: true,
-      rotationDeg: facingYaw,
-      pitchDeg: 65,
-      rollDeg: 0,
-      scale: smartScale,
-      fontFamily: 'Georgia',
-      fontWeight: 500,
-      fontItalic: false,
-      fontSize: 42,
-      fontColor: '#FFFFFF',
-      accentColor: '#0B2E22',
-      dotColor: '#FFFFFF',
-      animation: {
-        inFrame: trimStartFrame,
-        outFrame: trimEndFrame,
-        preset: 'underline_reveal',
-        transitionFrames: Math.max(24, Math.round(project.sourceVideo?.fps ?? 30)),
-      },
-    };
-    addLabel(newLabel);
   };
 
   const createLabel = (mode: LabelMode) => {
@@ -123,13 +96,17 @@ export const LabelInspector: React.FC = () => {
           : '7.16 ACRES'
         : selectedLot
           ? selectedLot.name
-          : 'Homesite 901';
+          : 'Parcel Label';
 
     const facingYaw = computeCameraFacingYawDeg(project.cameraTrack?.frames, currentFrame);
+    const maxF = project.sourceVideo ? Math.max(1, project.sourceVideo.frameCount - 1) : 300;
+    const safeIn = Math.max(0, Math.min(trimStartFrame, currentFrame));
+    const safeOut = Math.min(maxF, Math.max(trimEndFrame, currentFrame + 1, safeIn + 2));
 
     const newLabel: AnimatedLabel = {
-      id: `lbl_${Date.now().toString(36)}`,
+      id: `lbl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       lotId: selectedLot?.id ?? null,
+      visible: true,
       text: defaultText,
       mode,
       anchorEnu: anchor,
@@ -144,11 +121,11 @@ export const LabelInspector: React.FC = () => {
       fontItalic: mode === 'ground_plane_3d',
       fontSize: 42,
       fontColor: '#FFFFFF',
-      accentColor: '#0B2E22', // Deep forest underline matching Yellowstone Club aesthetic
+      accentColor: '#0B2E22',
       dotColor: '#FFFFFF',
       animation: {
-        inFrame: trimStartFrame,
-        outFrame: trimEndFrame,
+        inFrame: safeIn,
+        outFrame: safeOut,
         preset: mode === 'callout_underline' ? 'underline_reveal' : 'fade',
         transitionFrames: Math.max(24, Math.round(project.sourceVideo?.fps ?? 30)),
       },
@@ -193,125 +170,179 @@ export const LabelInspector: React.FC = () => {
         </button>
       </div>
 
-      {/* Imported KML Text Placemarks (Exact GPS/DEM 3D Positions) */}
-      {kmlPoints.length > 0 && (
-        <div className="rounded bg-surface/60 border border-border/80 overflow-hidden">
-          <div className="flex items-center justify-between px-2.5 py-1.5">
-            <button
-              onClick={() => setShowKmlPoints((v) => !v)}
-              className="flex items-center gap-1 text-[11px] font-semibold text-emerald-300 hover:text-emerald-200"
-            >
-              {showKmlPoints ? (
-                <ChevronDown className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5" />
-              )}
-              <MapPin className="w-3 h-3" />
-              KML Placemarks ({kmlPoints.length})
-            </button>
-            <button
-              onClick={() => {
-                const nearby = kmlPoints.filter((pt) => Math.hypot(pt.enu[0], pt.enu[1]) < 650);
-                (nearby.length > 0 ? nearby : kmlPoints.slice(0, 3)).forEach((pt) =>
-                  createLabelFromKmlPoint(pt)
-                );
-              }}
-              title="Add 3D labels for all nearby KML placemarks at their exact GPS locations"
-              className="px-1.5 py-0.5 rounded bg-emerald-600/25 border border-emerald-500/40 hover:bg-emerald-600/40 text-[10px] font-medium text-emerald-200"
-            >
-              + Add Nearby
-            </button>
-          </div>
-          {showKmlPoints && (
-            <div className="px-2 pb-2 max-h-36 overflow-y-auto space-y-1">
-              {kmlPoints.map((pt) => {
-                const distM = Math.round(Math.hypot(pt.enu[0], pt.enu[1]));
-                return (
-                  <div
-                    key={pt.id}
-                    className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#141821] border border-border/60"
-                  >
-                    <div className="truncate">
-                      <span className="text-[11px] text-slate-200 font-medium">{pt.name}</span>
-                      <span className="text-[9px] text-slate-500 ml-1.5 font-mono">
-                        {distM > 999 ? `${(distM / 1000).toFixed(1)}km` : `${distM}m`}
-                      </span>
-                    </div>
-                    <button
-                      onClick={() => createLabelFromKmlPoint(pt)}
-                      className="px-1.5 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-[10px] text-slate-200 shrink-0"
-                    >
-                      + Add
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Labels List */}
+      {/* Labels List (Auto-Imported from KML + Custom Labels) */}
       <div className="space-y-1">
-        <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
-          <Type className="w-3.5 h-3.5" />
-          Animated Labels ({project.labels.length})
+        <div className="flex items-center justify-between">
+          <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
+            <Type className="w-3.5 h-3.5" />
+            Animated Labels ({project.labels.length})
+          </div>
+          {kmlPoints.length > 0 && (
+            <button
+              onClick={handleRestoreKmlLabels}
+              title="Re-import any missing KML point placemarks as animated labels"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600/20 border border-emerald-500/35 hover:bg-emerald-600/35 text-[10px] font-medium text-emerald-200"
+            >
+              <MapPin className="w-3 h-3" />
+              Restore KML
+            </button>
+          )}
         </div>
         {project.labels.length === 0 ? (
           <p className="text-[11px] text-slate-400 py-2">
-            Add an underlined <b>Callout Label</b> (e.g. &ldquo;Homesite 901&rdquo;) or{' '}
-            <b>3D Ground Text</b> (e.g. &ldquo;7.16 ACRES&rdquo;) laid directly onto the slope.
+            Add an underlined <b>Callout Label</b> or <b>3D Ground Text</b>, or load a KML/KMZ to
+            auto-import all placemark labels.
           </p>
         ) : (
-          project.labels.map((lb) => (
-            <div
-              key={lb.id}
-              onClick={() => selectLabel(lb.id)}
-              className={`flex items-center justify-between px-2.5 py-2 rounded cursor-pointer border ${
-                selectedLabel?.id === lb.id
-                  ? 'bg-red-500/15 border-red-500/50 text-white'
-                  : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              <div className="truncate">
-                <div className="font-medium truncate">{lb.text}</div>
-                <div className="text-[10px] text-slate-400">
-                  {lb.mode === 'callout_underline' ? 'Callout' : '3D Plane'} · {lb.fontFamily} ·{' '}
-                  <span className="font-mono text-indigo-300">
-                    F{lb.animation.inFrame}–F{lb.animation.outFrame}
-                  </span>
+          <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+            {project.labels.map((lb) => {
+              const isVisible = lb.visible !== false;
+              return (
+                <div
+                  key={lb.id}
+                  onClick={() => selectLabel(lb.id)}
+                  className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded cursor-pointer border transition ${
+                    selectedLabel?.id === lb.id
+                      ? 'bg-red-500/15 border-red-500/50 text-white'
+                      : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
+                  } ${!isVisible ? 'opacity-55' : ''}`}
+                >
+                  <div className="truncate min-w-0">
+                    <div className="font-medium truncate">{lb.text}</div>
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {lb.mode === 'callout_underline' ? 'Callout' : '3D Plane'} · {lb.fontFamily} ·{' '}
+                      <span className="font-mono text-indigo-300">
+                        F{lb.animation.inFrame}–F{lb.animation.outFrame}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateLabel(lb.id, { visible: !isVisible });
+                      }}
+                      title={isVisible ? 'Hide label' : 'Show label'}
+                      className={`p-1 ${
+                        isVisible
+                          ? 'text-slate-300 hover:text-white'
+                          : 'text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      {isVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCopyStyle(lb.id);
+                      }}
+                      title="Copy label style (font, colors, scale, tilt, animation & hover height)"
+                      className={`p-1 ${
+                        justCopiedId === lb.id
+                          ? 'text-emerald-400'
+                          : 'text-slate-400 hover:text-sky-300'
+                      }`}
+                    >
+                      {justCopiedId === lb.id ? (
+                        <ClipboardCheck className="w-3.5 h-3.5" />
+                      ) : (
+                        <ClipboardCopy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      disabled={!copiedLabelStyle}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handlePasteStyle(lb.id);
+                      }}
+                      title={
+                        copiedLabelStyle
+                          ? 'Paste copied style onto this label (keeps text, GPS position & timing)'
+                          : 'Copy a label style first to enable Paste Style'
+                      }
+                      className={`p-1 disabled:opacity-25 ${
+                        justPastedId === lb.id
+                          ? 'text-emerald-400'
+                          : copiedLabelStyle
+                            ? 'text-amber-300 hover:text-amber-200'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        duplicateLabel(lb.id);
+                      }}
+                      title="Duplicate label (keeps exact font, scale, rotation, location & animation)"
+                      className="p-1 text-slate-400 hover:text-indigo-300"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeLabel(lb.id);
+                      }}
+                      title="Delete label"
+                      className="p-1 text-slate-500 hover:text-red-400"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center gap-0.5 shrink-0">
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    duplicateLabel(lb.id);
-                  }}
-                  title="Duplicate label (keeps exact font, scale, rotation, location & animation)"
-                  className="p-1 text-slate-400 hover:text-indigo-300"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeLabel(lb.id);
-                  }}
-                  title="Delete label"
-                  className="p-1 text-slate-500 hover:text-red-400"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ))
+              );
+            })}
+          </div>
         )}
       </div>
 
       {/* Selected Label Inspector */}
       {selectedLabel && (
         <div className="pt-3 border-t border-border space-y-3">
+          {/* Quick Style Transfer & Duplicate Bar */}
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              onClick={() => handleCopyStyle(selectedLabel.id)}
+              className={`flex items-center justify-center gap-1 py-1.5 px-2 rounded border text-[11px] font-medium transition ${
+                justCopiedId === selectedLabel.id
+                  ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
+                  : 'bg-surface border-border hover:bg-slate-700 text-slate-200'
+              }`}
+              title="Copy font, colors, scale, tilt, facing, hover height & animation style"
+            >
+              {justCopiedId === selectedLabel.id ? (
+                <ClipboardCheck className="w-3 h-3" />
+              ) : (
+                <ClipboardCopy className="w-3 h-3 text-sky-400" />
+              )}
+              {justCopiedId === selectedLabel.id ? 'Copied!' : 'Copy Style'}
+            </button>
+            <button
+              disabled={!copiedLabelStyle}
+              onClick={() => handlePasteStyle(selectedLabel.id)}
+              className={`flex items-center justify-center gap-1 py-1.5 px-2 rounded border text-[11px] font-medium transition disabled:opacity-35 ${
+                justPastedId === selectedLabel.id
+                  ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
+                  : copiedLabelStyle
+                    ? 'bg-amber-500/15 border-amber-500/50 hover:bg-amber-500/25 text-amber-200'
+                    : 'bg-surface border-border text-slate-400'
+              }`}
+              title="Apply copied style onto this label without changing its text, position, or In/Out"
+            >
+              <ClipboardPaste className="w-3 h-3" />
+              {justPastedId === selectedLabel.id ? 'Pasted!' : 'Paste Style'}
+            </button>
+            <button
+              onClick={() => duplicateLabel(selectedLabel.id)}
+              className="flex items-center justify-center gap-1 py-1.5 px-2 rounded bg-surface border border-border hover:bg-slate-700 text-[11px] font-medium text-slate-200 transition"
+              title="Duplicate this label"
+            >
+              <Copy className="w-3 h-3 text-indigo-300" />
+              Duplicate
+            </button>
+          </div>
           <label className="block space-y-1">
             <span className="text-slate-300">Label Text</span>
             <input

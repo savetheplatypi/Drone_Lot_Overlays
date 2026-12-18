@@ -101,7 +101,11 @@ export const TimelineBar: React.FC = () => {
     if (key.startsWith('lot:')) {
       return Boolean(lotMap.get(key.slice(4))?.visible);
     }
-    return key.startsWith('label:') && labelMap.has(key.slice(6));
+    if (key.startsWith('label:')) {
+      const lb = labelMap.get(key.slice(6));
+      return Boolean(lb && lb.visible !== false);
+    }
+    return false;
   });
 
   const computeTargetRowFromClientY = (clientY: number): number => {

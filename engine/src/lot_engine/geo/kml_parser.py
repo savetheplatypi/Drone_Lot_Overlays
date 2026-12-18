@@ -21,6 +21,7 @@ class ParsedLotPolygon:
     acreage: float
     fill_color_hex: str = "#E01B1B"
     fill_opacity: float = 0.55
+    visible: bool = True
 
 
 @dataclass
@@ -31,6 +32,7 @@ class ParsedPlacemarkPoint:
     lon: float
     lat: float
     alt_m: float = 0.0
+    visible: bool = True
 
 
 @dataclass
@@ -136,14 +138,22 @@ def parse_kml_or_kmz(path: str) -> ParsedKmlDocument:
         target = style_maps.get(style_url, style_url)
         return styles.get(target, ("#E01B1B", 0.55))
 
-    def walk(node: ET.Element, folder_stack: List[str]) -> None:
+    def _node_visible(node: ET.Element) -> bool:
+        vis_el = next((c for c in node if _strip_ns(c.tag) == "visibility"), None)
+        if vis_el is None or vis_el.text is None:
+            return True
+        val = vis_el.text.strip().lower()
+        return val not in ("0", "false", "no")
+
+    def walk(node: ET.Element, folder_stack: List[str], parent_visible: bool = True) -> None:
         tag = _strip_ns(node.tag)
         if tag in ("Folder", "Document"):
             name_el = next((c for c in node if _strip_ns(c.tag) == "name"), None)
             fname = name_el.text.strip() if (name_el is not None and name_el.text) else ""
             next_stack = folder_stack + ([fname] if fname else [])
+            next_visible = parent_visible and _node_visible(node)
             for child in node:
-                walk(child, next_stack)
+                walk(child, next_stack, next_visible)
             return
 
         if tag == "Placemark":
@@ -153,6 +163,7 @@ def parse_kml_or_kmz(path: str) -> ParsedKmlDocument:
             surl = surl_el.text.strip() if (surl_el is not None and surl_el.text) else None
             fill_hex, fill_op = resolve_style(surl)
             folder_name = " / ".join(folder_stack[-2:]) if folder_stack else ""
+            pm_visible = parent_visible and _node_visible(node)
 
             # Check for Polygon(s) inside Placemark (including MultiGeometry)
             polygons = [el for el in node.iter() if _strip_ns(el.tag) == "Polygon"]
@@ -199,6 +210,7 @@ def parse_kml_or_kmz(path: str) -> ParsedKmlDocument:
                             acreage=round(acreage, 2),
                             fill_color_hex=fill_hex,
                             fill_opacity=fill_op,
+                            visible=pm_visible,
                         )
                     )
 
@@ -220,12 +232,13 @@ def parse_kml_or_kmz(path: str) -> ParsedKmlDocument:
                                 lon=lon,
                                 lat=lat,
                                 alt_m=alt,
+                                visible=pm_visible,
                             )
                         )
             return
 
         for child in node:
-            walk(child, folder_stack)
+            walk(child, folder_stack, parent_visible)
 
-    walk(root, [])
+    walk(root, [], True)
     return doc

@@ -128,6 +128,7 @@ export interface LabelAnimation {
 export interface KmlPointFeature {
   id: string;
   name: string;
+  visible?: boolean;
   lat: number;
   lon: number;
   altMeters: number;
@@ -137,6 +138,7 @@ export interface KmlPointFeature {
 export interface AnimatedLabel {
   id: string;
   lotId?: string | null;
+  visible?: boolean;
   text: string;
   mode: LabelMode;
   anchorEnu: [number, number, number];

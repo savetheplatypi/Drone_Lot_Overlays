@@ -276,7 +276,7 @@ def api_parse_kml(req: KmlParseRequest) -> Dict[str, Any]:
             {
                 "id": lot.id,
                 "name": lot.name,
-                "visible": idx == 0,  # Enable primary lot by default; user can toggle neighbors on
+                "visible": lot.visible,
                 "acreage": lot.acreage,
                 "verticesWgs84": [[lon, lat] for lon, lat in lot.vertices_lon_lat],
                 "drapedVerticesEnu": [[float(p[0]), float(p[1]), float(p[2])] for p in enu_pts],
@@ -300,6 +300,7 @@ def api_parse_kml(req: KmlParseRequest) -> Dict[str, Any]:
             {
                 "id": pt.id,
                 "name": pt.name,
+                "visible": pt.visible,
                 "lat": pt.lat,
                 "lon": pt.lon,
                 "altMeters": alt,

@@ -12,6 +12,26 @@ import type {
   Wgs84Origin,
 } from '@shared/schema/project.schema';
 import type { TerrainHeightGrid } from '../three/TerrainMeshLayer';
+import { computeCameraFacingYawDeg } from '../utils/kmlLabels';
+
+export interface LabelStyleClipboard {
+  mode: AnimatedLabel['mode'];
+  fontFamily: string;
+  fontWeight: number;
+  fontItalic: boolean;
+  fontSize: number;
+  fontColor: string;
+  accentColor: string;
+  dotColor: string;
+  scale: number;
+  rotationDeg: number;
+  pitchDeg?: number;
+  rollDeg?: number;
+  clampToGround?: boolean;
+  hoverHeightZ: number;
+  animationPreset: AnimatedLabel['animation']['preset'];
+  transitionFrames: number;
+}
 
 const DEFAULT_MAP_SETTINGS: MapProviderSettings = {
   satelliteProvider: 'esri',
@@ -106,6 +126,8 @@ export interface AppState {
   trackProgress: { active: boolean; progress: number; message: string; error?: string | null };
   /** Loaded custom/system fonts */
   availableFonts: string[];
+  /** Copied label style clipboard for 1-click Copy Style / Paste Style */
+  copiedLabelStyle: LabelStyleClipboard | null;
   /** Shared 3D DEM heightfield grid for terrain depth occlusion & interior lot draping */
   terrainGrid: TerrainHeightGrid | null;
 
@@ -122,7 +144,8 @@ export interface AppState {
     kmlPath: string,
     origin: Wgs84Origin,
     lots: LotFeature[],
-    points?: KmlPointFeature[]
+    points?: KmlPointFeature[],
+    autoLabels?: AnimatedLabel[]
   ) => void;
   setKmlPoints: (points: KmlPointFeature[]) => void;
   setCameraTrack: (track: CameraTrackData, jobId?: string | null, originOverride?: Wgs84Origin | null) => void;
@@ -143,6 +166,8 @@ export interface AppState {
   selectLabel: (id: string | null) => void;
   addLabel: (label: AnimatedLabel) => void;
   duplicateLabel: (id: string) => void;
+  copyLabelStyle: (id: string) => void;
+  pasteLabelStyle: (id: string) => void;
   updateLabel: (id: string, patch: Partial<AnimatedLabel>) => void;
   updateLabelAnimation: (id: string, patch: Partial<AnimatedLabel['animation']>) => void;
   removeLabel: (id: string) => void;
@@ -202,6 +227,7 @@ export const useProjectStore = create<AppState>((set) => ({
   inspectorTab: 'align',
   trackProgress: { active: false, progress: 0, message: '' },
   availableFonts: ['Georgia', 'Times New Roman', 'Garamond', 'Segoe UI', 'Arial', 'Helvetica Neue'],
+  copiedLabelStyle: null,
   terrainGrid: null,
 
   setProject: (proj, filePath = null) =>
@@ -261,10 +287,17 @@ export const useProjectStore = create<AppState>((set) => ({
   setSourceVideo: (meta, proxyPath = null) =>
     set((s) => {
       const last = Math.max(1, meta.frameCount - 1);
-      // Sync existing lot/label outFrames if they were default
+      // Sync existing lot/label outFrames so KML items loaded before video span the full clip
       const updatedLots = s.project.lots.map((l) => ({
         ...l,
         animation: { ...l.animation, outFrame: Math.min(last, Math.max(l.animation.outFrame, last)) },
+      }));
+      const updatedLabels = s.project.labels.map((lb) => ({
+        ...lb,
+        animation: {
+          ...lb.animation,
+          outFrame: Math.min(last, Math.max(lb.animation.outFrame, last)),
+        },
       }));
       return {
         proxyVideoPath: proxyPath,
@@ -279,6 +312,7 @@ export const useProjectStore = create<AppState>((set) => ({
           ...s.project,
           sourceVideo: meta,
           lots: updatedLots,
+          labels: updatedLabels,
         },
       };
     }),
@@ -296,17 +330,29 @@ export const useProjectStore = create<AppState>((set) => ({
       proxyMessage: message ?? s.proxyMessage,
     })),
 
-  setKmlData: (kmlPath, origin, lots, points = []) =>
-    set((s) => ({
-      selectedLotId: lots[0]?.id ?? null,
-      project: {
-        ...s.project,
-        kmlSourcePath: kmlPath,
-        originWgs84: origin,
-        lots,
-        kmlPoints: points,
-      },
-    })),
+  setKmlData: (kmlPath, origin, lots, points = [], autoLabels) =>
+    set((s) => {
+      const nextLabels = autoLabels !== undefined ? autoLabels : s.project.labels;
+      const firstVisLot = lots.find((l) => l.visible) ?? lots[0] ?? null;
+      const firstVisLabel = nextLabels.find((lb) => lb.visible !== false) ?? nextLabels[0] ?? null;
+      const nextOrder = [
+        ...nextLabels.map((lb) => `label:${lb.id}`),
+        ...lots.map((l) => `lot:${l.id}`),
+      ];
+      return {
+        selectedLotId: firstVisLot?.id ?? null,
+        selectedLabelId: firstVisLabel?.id ?? null,
+        project: {
+          ...s.project,
+          kmlSourcePath: kmlPath,
+          originWgs84: origin,
+          lots,
+          labels: nextLabels,
+          kmlPoints: points,
+          timelineOrder: nextOrder,
+        },
+      };
+    }),
   setKmlPoints: (points) =>
     set((s) => ({
       project: {
@@ -316,14 +362,27 @@ export const useProjectStore = create<AppState>((set) => ({
     })),
 
   setCameraTrack: (track, jobId = null, originOverride = null) =>
-    set((s) => ({
-      activeTrackJobId: jobId ?? s.activeTrackJobId,
-      project: {
-        ...s.project,
-        originWgs84: s.project.originWgs84 ?? originOverride ?? null,
-        cameraTrack: track,
-      },
-    })),
+    set((s) => {
+      // If KML labels were auto-imported before the camera track loaded (rotationDeg === 0),
+      // orient them toward the drone camera automatically so they face the viewer cleanly!
+      const hadTrack = Boolean(s.project.cameraTrack?.frames?.length);
+      let nextLabels = s.project.labels;
+      if (!hadTrack && track.frames.length > 0 && s.project.labels.length > 0) {
+        const yaw = computeCameraFacingYawDeg(track.frames, s.currentFrame);
+        nextLabels = s.project.labels.map((lb) =>
+          lb.id.startsWith('lbl_kml_') && lb.rotationDeg === 0 ? { ...lb, rotationDeg: yaw } : lb
+        );
+      }
+      return {
+        activeTrackJobId: jobId ?? s.activeTrackJobId,
+        project: {
+          ...s.project,
+          originWgs84: s.project.originWgs84 ?? originOverride ?? null,
+          cameraTrack: track,
+          labels: nextLabels,
+        },
+      };
+    }),
 
   setCurrentFrame: (frame, isUserSeek = true) =>
     set((s) => ({
@@ -447,6 +506,75 @@ export const useProjectStore = create<AppState>((set) => ({
         },
       };
     }),
+  copyLabelStyle: (id) =>
+    set((s) => {
+      const src = s.project.labels.find((lb) => lb.id === id);
+      if (!src) return s;
+      return {
+        copiedLabelStyle: {
+          mode: src.mode,
+          fontFamily: src.fontFamily,
+          fontWeight: src.fontWeight,
+          fontItalic: src.fontItalic,
+          fontSize: src.fontSize,
+          fontColor: src.fontColor,
+          accentColor: src.accentColor,
+          dotColor: src.dotColor,
+          scale: src.scale,
+          rotationDeg: src.rotationDeg,
+          pitchDeg: src.pitchDeg,
+          rollDeg: src.rollDeg,
+          clampToGround: src.clampToGround,
+          hoverHeightZ: src.offsetEnu[2],
+          animationPreset: src.animation.preset,
+          transitionFrames: src.animation.transitionFrames,
+        },
+      };
+    }),
+  pasteLabelStyle: (id) =>
+    set((s) => {
+      const style = s.copiedLabelStyle;
+      if (!style) return s;
+      const exists = s.project.labels.some((lb) => lb.id === id);
+      if (!exists) return s;
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: {
+          ...s.project,
+          labels: s.project.labels.map((lb) =>
+            lb.id === id
+              ? {
+                  ...lb,
+                  mode: style.mode,
+                  fontFamily: style.fontFamily,
+                  fontWeight: style.fontWeight,
+                  fontItalic: style.fontItalic,
+                  fontSize: style.fontSize,
+                  fontColor: style.fontColor,
+                  accentColor: style.accentColor,
+                  dotColor: style.dotColor,
+                  scale: style.scale,
+                  rotationDeg: style.rotationDeg,
+                  pitchDeg: style.pitchDeg,
+                  rollDeg: style.rollDeg,
+                  clampToGround: style.clampToGround,
+                  offsetEnu: [lb.offsetEnu[0], lb.offsetEnu[1], style.hoverHeightZ] as [
+                    number,
+                    number,
+                    number,
+                  ],
+                  animation: {
+                    ...lb.animation,
+                    preset: style.animationPreset,
+                    transitionFrames: style.transitionFrames,
+                  },
+                }
+              : lb
+          ),
+        },
+      };
+    }),
   updateLabel: (id, patch) =>
     set((s) => ({
       project: {
@@ -491,10 +619,14 @@ export const useProjectStore = create<AppState>((set) => ({
   moveTimelineItem: (key, direction) =>
     set((s) => {
       const fullOrder = getUnifiedTimelineOrder(s.project);
-      // Filter to visible timeline entries so hidden lots don't act as invisible speedbumps
+      // Filter to visible timeline entries so hidden lots/labels don't act as invisible speedbumps
       const visibleLotIds = new Set(s.project.lots.filter((l) => l.visible).map((l) => l.id));
+      const visibleLabelIds = new Set(
+        s.project.labels.filter((lb) => lb.visible !== false).map((lb) => lb.id)
+      );
       const isVisibleKey = (k: string) =>
-        k.startsWith('label:') || (k.startsWith('lot:') && visibleLotIds.has(k.slice(4)));
+        (k.startsWith('label:') && visibleLabelIds.has(k.slice(6))) ||
+        (k.startsWith('lot:') && visibleLotIds.has(k.slice(4)));
 
       const idx = fullOrder.indexOf(key);
       if (idx < 0) return s;
@@ -539,8 +671,12 @@ export const useProjectStore = create<AppState>((set) => ({
     set((s) => {
       const fullOrder = getUnifiedTimelineOrder(s.project);
       const visibleLotIds = new Set(s.project.lots.filter((l) => l.visible).map((l) => l.id));
+      const visibleLabelIds = new Set(
+        s.project.labels.filter((lb) => lb.visible !== false).map((lb) => lb.id)
+      );
       const isVisibleKey = (k: string) =>
-        k.startsWith('label:') || (k.startsWith('lot:') && visibleLotIds.has(k.slice(4)));
+        (k.startsWith('label:') && visibleLabelIds.has(k.slice(6))) ||
+        (k.startsWith('lot:') && visibleLotIds.has(k.slice(4)));
 
       const visibleKeys = fullOrder.filter(isVisibleKey);
       const fromVisIdx = visibleKeys.indexOf(key);

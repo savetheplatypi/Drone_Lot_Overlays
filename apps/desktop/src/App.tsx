@@ -17,8 +17,9 @@ import {
   Type,
   Undo2,
 } from 'lucide-react';
-import type { LotFeature, LotProject } from '@shared/schema/project.schema';
+import type { AnimatedLabel, LotFeature, LotProject } from '@shared/schema/project.schema';
 import { useProjectStore } from './store/projectStore';
+import { buildLabelFromKmlPoint, computeCameraFacingYawDeg } from './utils/kmlLabels';
 import {
   autoCalibrateTrackWithProgress,
   checkEngineHealth,
@@ -459,20 +460,35 @@ export const App: React.FC = () => {
         project.mapSettings.mapboxToken
       );
       const outFrame = project.sourceVideo
-        ? Math.min(trimEndFrame, project.sourceVideo.frameCount - 1)
+        ? Math.max(trimEndFrame, project.sourceVideo.frameCount - 1)
         : 300;
+      const inFrame = 0;
       const lots: LotFeature[] = parsed.lots.map((l) => ({
         ...l,
         animation: {
-          inFrame: trimStartFrame,
+          inFrame,
           outFrame,
           preset: 'fade',
           transitionFrames: 24,
         },
       }));
-      setKmlData(kmlPath, parsed.originWgs84, lots, parsed.points ?? []);
+      const kmlPts = parsed.points ?? [];
+      const curState = useProjectStore.getState();
+      const facingYaw = computeCameraFacingYawDeg(
+        curState.project.cameraTrack?.frames,
+        curState.currentFrame
+      );
+      const autoLabels: AnimatedLabel[] = kmlPts.map((pt) =>
+        buildLabelFromKmlPoint(pt, lots, {
+          inFrame,
+          outFrame,
+          fps: project.sourceVideo?.fps ?? 30,
+          facingYawDeg: facingYaw,
+        })
+      );
+      setKmlData(kmlPath, parsed.originWgs84, lots, kmlPts, autoLabels);
       setStatusBanner(
-        `Loaded ${lots.length} lot(s)${parsed.points?.length ? ` & ${parsed.points.length} KML text placemark(s)` : ''} draped onto 3D terrain elevation.`
+        `Loaded ${lots.length} lot(s)${autoLabels.length ? ` & ${autoLabels.length} KML label(s)` : ''} draped onto 3D terrain elevation.`
       );
 
       // If a DJI video is already loaded (and not visually SfM-tracked yet), snap instant telemetry preview!

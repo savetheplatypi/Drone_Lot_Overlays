@@ -98,6 +98,7 @@ export interface KmlParseResponse {
   points: Array<{
     id: string;
     name: string;
+    visible?: boolean;
     lat: number;
     lon: number;
     altMeters: number;
