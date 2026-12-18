@@ -79,6 +79,9 @@ export const VideoViewport: React.FC = () => {
     inspectorTab,
     selectedLabelId,
     setIsPlaying,
+    selectLot,
+    selectLabel,
+    setInspectorTab,
     addLandmark,
     updateLandmark,
     updateManualNudge,
@@ -115,6 +118,7 @@ export const VideoViewport: React.FC = () => {
     labelId?: string;
     clampToGround?: boolean;
     startHoverZ?: number;
+    hasDragged: boolean;
     startX: number;
     startY: number;
     startOffset: [number, number, number];
@@ -474,15 +478,47 @@ export const VideoViewport: React.FC = () => {
     project.labels.find((lb) => lb.id === selectedLabelId) ?? null;
   const isMovingLabel = moveLotMode && inspectorTab === 'labels' && selectedLabel !== null;
 
-  // Direct 1-to-1 mouse drag to reposition either the selected Label (when in Labels tab)
-  // OR the entire 3D Lot (when in Lots/Align tab) directly in the viewport!
+  // Direct 3D click-to-select + 1-to-1 drag for Labels & Lots directly in the viewport!
+  // Priority: (1) visible Label (tight UV + forgiving halo for distant mountain peaks like Lone Peak),
+  // (2) visible Lot polygon underneath, (3) empty background fallback.
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!moveLotMode || pendingLandmark || draggingPinId || !track || !sceneRef.current) return;
+    if (pendingLandmark || draggingPinId || !track || !sceneRef.current) return;
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
     const gs = sceneRef.current;
-    pushUndoSnapshot();
+
+    const normX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const normY = (e.clientY - rect.top) / Math.max(1, rect.height);
+    const hit = showOverlay
+      ? gs.pickViewportTarget(normX, normY, rect.width, rect.height)
+      : null;
+
+    let activeTarget: 'label' | 'lot' | null = null;
+    let targetLabel = selectedLabel;
+    let targetLotId: string | null = null;
+
+    if (hit?.kind === 'label') {
+      const found = project.labels.find((lb) => lb.id === hit.id) ?? null;
+      if (found) {
+        selectLabel(found.id);
+        setInspectorTab('labels');
+        targetLabel = found;
+        activeTarget = 'label';
+      }
+    } else if (hit?.kind === 'lot') {
+      selectLot(hit.id);
+      if (inspectorTab === 'labels') {
+        setInspectorTab('lots');
+      }
+      targetLotId = hit.id;
+      activeTarget = 'lot';
+    } else if (moveLotMode && inspectorTab !== 'labels') {
+      // Clicking & dragging outside all polygons while in Move Lot / Align mode still nudges the lot
+      activeTarget = 'lot';
+    }
+
+    if (!moveLotMode || !activeTarget) return;
 
     const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(gs.camera.quaternion).normalize();
     const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(gs.camera.quaternion).normalize();
@@ -490,11 +526,11 @@ export const VideoViewport: React.FC = () => {
     const worldScale = Math.max(0.05, gs.worldGroup.scale.x);
     const intr = track.intrinsics;
 
-    if (isMovingLabel && selectedLabel) {
+    if (activeTarget === 'label' && targetLabel) {
       const labelWorldPos = new THREE.Vector3(
-        selectedLabel.anchorEnu[0] + selectedLabel.offsetEnu[0],
-        selectedLabel.anchorEnu[1] + selectedLabel.offsetEnu[1],
-        selectedLabel.anchorEnu[2] + selectedLabel.offsetEnu[2] + 1.5
+        targetLabel.anchorEnu[0] + targetLabel.offsetEnu[0],
+        targetLabel.anchorEnu[1] + targetLabel.offsetEnu[1],
+        targetLabel.anchorEnu[2] + targetLabel.offsetEnu[2] + 1.5
       ).applyMatrix4(gs.worldGroup.matrixWorld);
       const depth = Math.max(10, gs.camera.position.distanceTo(labelWorldPos));
       const metersPerPxX = ((intr.width / intr.fx) * depth) / Math.max(1, rect.width);
@@ -503,15 +539,16 @@ export const VideoViewport: React.FC = () => {
       e.currentTarget.setPointerCapture(e.pointerId);
       lotDragRef.current = {
         target: 'label',
-        labelId: selectedLabel.id,
-        clampToGround: selectedLabel.clampToGround !== false,
-        startHoverZ: selectedLabel.offsetEnu[2],
+        labelId: targetLabel.id,
+        clampToGround: targetLabel.clampToGround !== false,
+        startHoverZ: targetLabel.offsetEnu[2],
+        hasDragged: false,
         startX: e.clientX,
         startY: e.clientY,
-        startOffset: [...selectedLabel.offsetEnu],
+        startOffset: [...targetLabel.offsetEnu],
         startRot: [0, 0, 0],
-        startLabelYaw: selectedLabel.rotationDeg,
-        startScale: selectedLabel.scale,
+        startLabelYaw: targetLabel.rotationDeg,
+        startScale: targetLabel.scale,
         camRight,
         camUp,
         invWorldQuat,
@@ -523,7 +560,10 @@ export const VideoViewport: React.FC = () => {
     }
 
     // Determine lot centroid depth from camera for exact 1-to-1 screen-space gliding
-    const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
+    const primaryLot =
+      (targetLotId ? project.lots.find((l) => l.id === targetLotId) : null) ??
+      project.lots.find((l) => l.visible) ??
+      project.lots[0];
     const centroid = primaryLot
       ? new THREE.Vector3(
           primaryLot.centroidEnu[0],
@@ -539,6 +579,7 @@ export const VideoViewport: React.FC = () => {
     e.currentTarget.setPointerCapture(e.pointerId);
     lotDragRef.current = {
       target: 'lot',
+      hasDragged: false,
       startX: e.clientX,
       startY: e.clientY,
       startOffset: [...track.manualNudge.offsetEnu],
@@ -558,6 +599,12 @@ export const VideoViewport: React.FC = () => {
     if (!drag) return;
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
+    if (!drag.hasDragged) {
+      // Wait for 3px movement so a clean click to select a label/lot never nudges its position!
+      if (Math.hypot(dx, dy) < 3) return;
+      drag.hasDragged = true;
+      pushUndoSnapshot();
+    }
 
     if (drag.target === 'label' && drag.labelId) {
       if (e.shiftKey) {

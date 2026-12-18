@@ -144,6 +144,12 @@ export class KmlLotLayer {
     }
   >();
 
+  public getPickableFillMeshes(): THREE.Mesh[] {
+    return Array.from(this.lotMeshes.values())
+      .map((e) => e.fillMesh)
+      .filter((m) => m.visible);
+  }
+
   public dispose(): void {
     for (const entry of this.lotMeshes.values()) {
       entry.borderOccluderMat?.dispose();
@@ -229,6 +235,7 @@ export class KmlLotLayer {
       });
 
       const fillMesh = new THREE.Mesh(fillGeom, fillMat);
+      fillMesh.userData.lotId = lot.id;
       // Top lot in timeline (index 0) renders FIRST and claims stencil=1 so it always wins on top
       fillMesh.renderOrder = 10 + lotIdx;
 

@@ -540,6 +540,8 @@ export const useProjectStore = create<AppState>((set) => ({
       return {
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
+        selectedLabelId: id,
+        timelineFocus: 'label',
         project: {
           ...s.project,
           labels: s.project.labels.map((lb) =>

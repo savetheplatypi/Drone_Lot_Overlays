@@ -206,6 +206,148 @@ export class GeospatialScene {
     return [localPt.x, localPt.y, groundZ];
   }
 
+  /**
+   * Smart 3D viewport hit-testing:
+   * 1. Exact tight-UV 3D raycast against visible labels (ignoring transparent canvas margins
+   *    so clicking the red lot around a label falls cleanly through to the lot!).
+   * 2. Forgiving screen-space proximity pick for tiny distant labels (e.g., mountain peaks
+   *    like "Lone Peak" that appear only ~30px wide before scaling up).
+   * 3. Exact 3D raycast against visible lot fill meshes (honoring top timeline stacking order).
+   */
+  public pickViewportTarget(
+    normX: number,
+    normY: number,
+    stageWidthPx: number,
+    stageHeightPx: number
+  ): { kind: 'label'; id: string } | { kind: 'lot'; id: string } | null {
+    this.camera.updateMatrixWorld(true);
+    this.worldGroup.updateMatrixWorld(true);
+
+    const ndcX = normX * 2 - 1;
+    const ndcY = -(normY * 2 - 1);
+    const clickPxX = normX * stageWidthPx;
+    const clickPxY = normY * stageHeightPx;
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+
+    // Pass 1: Tight-UV 3D raycast against visible labels (highest renderOrder wins)
+    const labelEntries = this.labelLayer.getPickableEntries();
+    if (labelEntries.length > 0) {
+      const entryByMesh = new Map(labelEntries.map((e) => [e.mesh, e]));
+      const labelHits = raycaster.intersectObjects(
+        labelEntries.map((e) => e.mesh),
+        false
+      );
+      let bestLabelHit: { id: string; renderOrder: number; dist: number } | null = null;
+      for (const hit of labelHits) {
+        const entry = entryByMesh.get(hit.object as THREE.Mesh);
+        if (!entry || !hit.uv) continue;
+        if (
+          Math.abs(hit.uv.x - 0.5) <= entry.hitHalfU &&
+          Math.abs(hit.uv.y - 0.5) <= entry.hitHalfV
+        ) {
+          if (
+            !bestLabelHit ||
+            entry.mesh.renderOrder > bestLabelHit.renderOrder ||
+            (entry.mesh.renderOrder === bestLabelHit.renderOrder && hit.distance < bestLabelHit.dist)
+          ) {
+            bestLabelHit = {
+              id: entry.id,
+              renderOrder: entry.mesh.renderOrder,
+              dist: hit.distance,
+            };
+          }
+        }
+      }
+      if (bestLabelHit) {
+        return { kind: 'label', id: bestLabelHit.id };
+      }
+
+      // Pass 2: Forgiving screen-space hit test for small / distant labels (e.g. Lone Peak)
+      let bestNear: { id: string; distPx: number } | null = null;
+      for (const entry of labelEntries) {
+        const geom = entry.mesh.geometry as THREE.PlaneGeometry;
+        const params = geom.parameters;
+        const hw = (params?.width ?? 60) * entry.hitHalfU;
+        const hh = (params?.height ?? 16) * entry.hitHalfV;
+        const corners = [
+          new THREE.Vector3(-hw, -hh, 0),
+          new THREE.Vector3(hw, -hh, 0),
+          new THREE.Vector3(hw, hh, 0),
+          new THREE.Vector3(-hw, hh, 0),
+          new THREE.Vector3(0, 0, 0),
+        ];
+
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        let anyInFront = false;
+        let centerPxX = 0;
+        let centerPxY = 0;
+
+        entry.mesh.updateMatrixWorld(true);
+        for (let ci = 0; ci < corners.length; ci++) {
+          const p = corners[ci].clone().applyMatrix4(entry.mesh.matrixWorld).project(this.camera);
+          if (p.z < -1 || p.z > 1) continue;
+          const sx = (p.x * 0.5 + 0.5) * stageWidthPx;
+          const sy = (-p.y * 0.5 + 0.5) * stageHeightPx;
+          if (ci === 4) {
+            centerPxX = sx;
+            centerPxY = sy;
+            anyInFront = true;
+          } else {
+            minX = Math.min(minX, sx);
+            maxX = Math.max(maxX, sx);
+            minY = Math.min(minY, sy);
+            maxY = Math.max(maxY, sy);
+          }
+        }
+        if (!anyInFront || !Number.isFinite(minX)) continue;
+
+        const boxW = maxX - minX;
+        const boxH = maxY - minY;
+        // Generous 18px halo for small/distant labels (<100px wide), tight 3px margin for large foreground labels
+        const padX = boxW < 100 ? 18 : 3;
+        const padY = boxH < 40 ? 16 : 3;
+        if (
+          clickPxX >= minX - padX &&
+          clickPxX <= maxX + padX &&
+          clickPxY >= minY - padY &&
+          clickPxY <= maxY + padY
+        ) {
+          const distPx = Math.hypot(clickPxX - centerPxX, clickPxY - centerPxY);
+          if (!bestNear || distPx < bestNear.distPx) {
+            bestNear = { id: entry.id, distPx };
+          }
+        }
+      }
+      if (bestNear) {
+        return { kind: 'label', id: bestNear.id };
+      }
+    }
+
+    // Pass 3: Exact 3D raycast against visible lot polygons (lowest renderOrder = top stencil winner)
+    const lotMeshes = this.lotLayer.getPickableFillMeshes();
+    if (lotMeshes.length > 0) {
+      const lotHits = raycaster.intersectObjects(lotMeshes, false);
+      let bestLot: { id: string; renderOrder: number } | null = null;
+      for (const hit of lotHits) {
+        const lid = hit.object.userData?.lotId as string | undefined;
+        if (!lid) continue;
+        if (!bestLot || hit.object.renderOrder < bestLot.renderOrder) {
+          bestLot = { id: lid, renderOrder: hit.object.renderOrder };
+        }
+      }
+      if (bestLot) {
+        return { kind: 'lot', id: bestLot.id };
+      }
+    }
+
+    return null;
+  }
+
   public dispose(): void {
     this.terrainLayer.dispose();
     this.topoLayer.dispose();

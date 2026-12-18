@@ -2,13 +2,17 @@ import * as THREE from 'three';
 import type { AnimatedLabel, LotFeature } from '@shared/schema/project.schema';
 import { computeAnimationFactor } from './KmlLotLayer';
 
-interface Label3dEntry {
+export interface Label3dEntry {
+  id: string;
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   tex: THREE.CanvasTexture;
   lastFactor: number;
+  /** Tight normalized half-width & half-height in UV space covering actual visible text/bar */
+  hitHalfU: number;
+  hitHalfV: number;
 }
 
 /**
@@ -25,6 +29,10 @@ interface Label3dEntry {
 export class AnimatedLabelLayer {
   public readonly group3d = new THREE.Group();
   private planeMeshes = new Map<string, Label3dEntry>();
+
+  public getPickableEntries(): Label3dEntry[] {
+    return Array.from(this.planeMeshes.values()).filter((e) => e.mesh.visible);
+  }
 
   public dispose(): void {
     for (const entry of this.planeMeshes.values()) {
@@ -165,6 +173,16 @@ export class AnimatedLabelLayer {
       const ctx = canvas.getContext('2d')!;
       this.drawLabelCanvas(ctx, w, h, label, 1.0);
 
+      // Compute tight UV hit bounds matching actual rendered text width so clicking empty
+      // transparent margins around a label cleanly falls through to the lot underneath!
+      const stylePrefix = `${label.fontItalic ? 'italic ' : ''}${Math.max(500, label.fontWeight)} `;
+      const isUnderline =
+        label.mode === 'callout_underline' || label.animation.preset === 'underline_reveal';
+      ctx.font = `${stylePrefix}${isUnderline ? 148 : 172}px "${label.fontFamily}", Georgia, serif`;
+      const measuredW = Math.min(w - 120, ctx.measureText(label.text || 'Label').width + 110);
+      const hitHalfU = Math.max(0.14, Math.min(0.49, (measuredW / w) * 0.5));
+      const hitHalfV = isUnderline ? 0.34 : 0.32;
+
       const tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 16;
@@ -189,6 +207,7 @@ export class AnimatedLabelLayer {
       });
 
       const mesh = new THREE.Mesh(geom, mat);
+      mesh.userData.labelId = label.id;
       mesh.visible = label.visible !== false;
       // High renderOrder guarantees labels ALWAYS render cleanly ON TOP of red fills & white borders;
       // top label in timeline (index 0) gets the highest renderOrder so it draws on top!
@@ -223,12 +242,15 @@ export class AnimatedLabelLayer {
 
       this.group3d.add(mesh);
       this.planeMeshes.set(label.id, {
+        id: label.id,
         mesh,
         mat,
         canvas,
         ctx,
         tex,
         lastFactor: 1.0,
+        hitHalfU,
+        hitHalfV,
       });
     }
   }
