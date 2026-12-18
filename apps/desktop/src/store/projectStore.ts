@@ -121,8 +121,12 @@ export interface AppState {
   isPlaying: boolean;
   trimStartFrame: number;
   trimEndFrame: number;
+  /** When non-null, timeline & playback are cropped/trimmed to [start, end] ("Trim Comp to Work Area") */
+  trimmedViewRange: { start: number; end: number } | null;
   selectedLotId: string | null;
+  selectedLotIds: string[];
   selectedLabelId: string | null;
+  selectedLabelIds: string[];
   /** Which timeline target I/O keyboard shortcuts trim: 'work_range' | 'lot' | 'label' */
   timelineFocus: 'work_range' | 'lot' | 'label';
   /** When set, the next click on the video viewport completes this satellite<->video landmark pair */
@@ -163,11 +167,14 @@ export interface AppState {
   setCurrentFrame: (frame: number, isUserSeek?: boolean) => void;
   setIsPlaying: (playing: boolean) => void;
   setTrimRange: (start: number, end: number) => void;
+  trimCompToWorkArea: () => void;
+  releaseTrimmedComp: () => void;
   setInspectorTab: (tab: 'align' | 'lots' | 'labels') => void;
   setTrackProgress: (p: { active: boolean; progress: number; message: string; error?: string | null }) => void;
 
   // Lots
-  selectLot: (id: string | null) => void;
+  selectLot: (id: string | null, preserveMulti?: boolean) => void;
+  setSelectedLotIds: (ids: string[]) => void;
   updateLot: (id: string, patch: Partial<LotFeature>) => void;
   setLotsVisibility: (ids: string[], visible: boolean) => void;
   updateLotStyle: (id: string, patch: Partial<LotFeature['style']>) => void;
@@ -179,7 +186,8 @@ export interface AppState {
   moveLotOrder: (id: string, direction: 'up' | 'down') => void;
 
   // Labels
-  selectLabel: (id: string | null) => void;
+  selectLabel: (id: string | null, preserveMulti?: boolean) => void;
+  setSelectedLabelIds: (ids: string[]) => void;
   addLabel: (label: AnimatedLabel) => void;
   duplicateLabel: (id: string) => void;
   copyLabelStyle: (id: string) => void;
@@ -237,8 +245,11 @@ export const useProjectStore = create<AppState>((set) => ({
   isPlaying: false,
   trimStartFrame: 0,
   trimEndFrame: 300,
+  trimmedViewRange: null,
   selectedLotId: null,
+  selectedLotIds: [],
   selectedLabelId: null,
+  selectedLabelIds: [],
   timelineFocus: 'work_range',
   pendingLandmark: null,
   pinAutoSolveNonce: 0,
@@ -259,18 +270,40 @@ export const useProjectStore = create<AppState>((set) => ({
         restoredIn + 1,
         Math.min(maxF, Math.round(proj.savedTrimEndFrame ?? maxF))
       );
+      const rawTrimView = proj.savedTrimmedViewRange;
+      const restoredTrimView =
+        rawTrimView &&
+        Number.isFinite(rawTrimView.start) &&
+        Number.isFinite(rawTrimView.end) &&
+        rawTrimView.end > rawTrimView.start
+          ? {
+              start: Math.max(0, Math.min(maxF - 1, Math.round(rawTrimView.start))),
+              end: Math.max(1, Math.min(maxF, Math.round(rawTrimView.end))),
+            }
+          : null;
+      const clampedFrame = restoredTrimView
+        ? Math.max(restoredTrimView.start, Math.min(restoredTrimView.end, restoredFrame))
+        : restoredFrame;
+      const firstLotId = proj.lots[0]?.id ?? null;
+      const firstLabelId = proj.labels[0]?.id ?? null;
       return {
         project: proj,
         undoStack: [],
         redoStack: [],
         projectFilePath: filePath,
-        currentFrame: restoredFrame,
+        currentFrame: clampedFrame,
         seekNonce: s.seekNonce + 1,
         isPlaying: false,
         trimStartFrame: restoredIn,
         trimEndFrame: restoredOut,
-        selectedLotId: proj.lots[0]?.id ?? null,
-        selectedLabelId: proj.labels[0]?.id ?? null,
+        trimmedViewRange:
+          restoredTrimView && restoredTrimView.end > restoredTrimView.start
+            ? restoredTrimView
+            : null,
+        selectedLotId: firstLotId,
+        selectedLotIds: firstLotId ? [firstLotId] : [],
+        selectedLabelId: firstLabelId,
+        selectedLabelIds: firstLabelId ? [firstLabelId] : [],
         timelineFocus: 'work_range',
       };
     }),
@@ -293,8 +326,11 @@ export const useProjectStore = create<AppState>((set) => ({
       isPlaying: false,
       trimStartFrame: 0,
       trimEndFrame: 300,
+      trimmedViewRange: null,
       selectedLotId: null,
+      selectedLotIds: [],
       selectedLabelId: null,
+      selectedLabelIds: [],
       timelineFocus: 'work_range',
       pendingLandmark: null,
       inspectorTab: 'align',
@@ -329,6 +365,7 @@ export const useProjectStore = create<AppState>((set) => ({
           meta.hasEmbeddedDjiTelemetry || meta.srtTelemetryPath
             ? last
             : Math.min(last, Math.round(meta.fps * 15)),
+        trimmedViewRange: null,
         project: {
           ...s.project,
           sourceVideo: meta,
@@ -362,7 +399,9 @@ export const useProjectStore = create<AppState>((set) => ({
       ];
       return {
         selectedLotId: firstVisLot?.id ?? null,
+        selectedLotIds: firstVisLot ? [firstVisLot.id] : [],
         selectedLabelId: firstVisLabel?.id ?? null,
+        selectedLabelIds: firstVisLabel ? [firstVisLabel.id] : [],
         kmlLotsBackup: lots.map((l) => ({
           ...l,
           style: { ...l.style },
@@ -418,6 +457,22 @@ export const useProjectStore = create<AppState>((set) => ({
   setIsPlaying: (playing) => set({ isPlaying: playing }),
   setTrimRange: (start, end) =>
     set({ trimStartFrame: Math.max(0, Math.round(start)), trimEndFrame: Math.max(1, Math.round(end)) }),
+  trimCompToWorkArea: () =>
+    set((s) => {
+      const maxF = s.project.sourceVideo
+        ? Math.max(1, s.project.sourceVideo.frameCount - 1)
+        : Math.max(1, s.trimEndFrame);
+      const start = Math.max(0, Math.min(maxF - 1, Math.round(s.trimStartFrame)));
+      const end = Math.max(start + 1, Math.min(maxF, Math.round(s.trimEndFrame)));
+      const clampedFrame = Math.max(start, Math.min(end, s.currentFrame));
+      const frameMoved = clampedFrame !== s.currentFrame;
+      return {
+        trimmedViewRange: { start, end },
+        currentFrame: clampedFrame,
+        seekNonce: frameMoved ? s.seekNonce + 1 : s.seekNonce,
+      };
+    }),
+  releaseTrimmedComp: () => set({ trimmedViewRange: null }),
   setInspectorTab: (tab) =>
     set((s) => ({
       inspectorTab: tab,
@@ -432,7 +487,13 @@ export const useProjectStore = create<AppState>((set) => ({
     })),
   setTrackProgress: (p) => set({ trackProgress: p }),
 
-  selectLot: (id) => set({ selectedLotId: id, timelineFocus: id ? 'lot' : 'work_range' }),
+  selectLot: (id, preserveMulti = false) =>
+    set((s) => ({
+      selectedLotId: id,
+      selectedLotIds: preserveMulti ? s.selectedLotIds : id ? [id] : [],
+      timelineFocus: id ? 'lot' : 'work_range',
+    })),
+  setSelectedLotIds: (ids) => set({ selectedLotIds: ids }),
   updateLot: (id, patch) =>
     set((s) => ({
       project: {
@@ -496,6 +557,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLotId: primaryId,
+        selectedLotIds: ids,
         timelineFocus: 'lot',
         project: {
           ...s.project,
@@ -528,6 +590,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLotId: nextSelected,
+        selectedLotIds: nextSelected ? [nextSelected] : [],
         project: {
           ...s.project,
           lots: nextLots,
@@ -562,6 +625,11 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLotId: restored[0]?.id ?? s.selectedLotId,
+        selectedLotIds: restored[0]
+          ? [restored[0].id]
+          : s.selectedLotId
+            ? [s.selectedLotId]
+            : [],
         timelineFocus: 'lot',
         project: {
           ...s.project,
@@ -591,7 +659,13 @@ export const useProjectStore = create<AppState>((set) => ({
       };
     }),
 
-  selectLabel: (id) => set({ selectedLabelId: id, timelineFocus: id ? 'label' : 'work_range' }),
+  selectLabel: (id, preserveMulti = false) =>
+    set((s) => ({
+      selectedLabelId: id,
+      selectedLabelIds: preserveMulti ? s.selectedLabelIds : id ? [id] : [],
+      timelineFocus: id ? 'label' : 'work_range',
+    })),
+  setSelectedLabelIds: (ids) => set({ selectedLabelIds: ids }),
   addLabel: (label) =>
     set((s) => {
       const nextOrder = getUnifiedTimelineOrder(s.project);
@@ -600,6 +674,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLabelId: label.id,
+        selectedLabelIds: [label.id],
         timelineFocus: 'label',
         project: {
           ...s.project,
@@ -636,6 +711,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLabelId: newId,
+        selectedLabelIds: [newId],
         timelineFocus: 'label',
         project: {
           ...s.project,
@@ -683,6 +759,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLabelId: primaryId,
+        selectedLabelIds: ids,
         timelineFocus: 'label',
         project: {
           ...s.project,
@@ -754,6 +831,7 @@ export const useProjectStore = create<AppState>((set) => ({
       undoStack: [...s.undoStack.slice(-39), s.project],
       redoStack: [],
       selectedLabelId: s.selectedLabelId === id ? null : s.selectedLabelId,
+      selectedLabelIds: s.selectedLabelIds.filter((x) => x !== id),
       project: {
         ...s.project,
         labels: s.project.labels.filter((lb) => lb.id !== id),
@@ -772,6 +850,7 @@ export const useProjectStore = create<AppState>((set) => ({
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
         selectedLabelId: nextSelected,
+        selectedLabelIds: nextSelected ? [nextSelected] : [],
         project: {
           ...s.project,
           labels: nextLabels,

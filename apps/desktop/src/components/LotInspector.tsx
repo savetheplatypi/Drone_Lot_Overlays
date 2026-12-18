@@ -17,11 +17,13 @@ export const LotInspector: React.FC = () => {
   const {
     project,
     selectedLotId,
+    selectedLotIds,
     currentFrame,
     trimEndFrame,
     copiedLotStyle,
     kmlLotsBackup,
     selectLot,
+    setSelectedLotIds,
     updateLot,
     setLotsVisibility,
     updateLotStyle,
@@ -32,32 +34,21 @@ export const LotInspector: React.FC = () => {
     restoreKmlLots,
   } = useProjectStore();
 
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    selectedLotId ? [selectedLotId] : []
-  );
   const [anchorId, setAnchorId] = useState<string | null>(selectedLotId);
   const [justCopiedId, setJustCopiedId] = useState<string | null>(null);
   const [justPasted, setJustPasted] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
-  // Keep local multi-selection synced when primary lot changes externally (viewport/timeline click)
+  // Keep anchor synced when primary lot changes externally
   useEffect(() => {
     const valid = new Set(project.lots.map((l) => l.id));
-    setSelectedIds((prev) => {
-      const cleaned = prev.filter((id) => valid.has(id));
-      if (selectedLotId && valid.has(selectedLotId) && !cleaned.includes(selectedLotId)) {
-        return [selectedLotId];
-      }
-      if (cleaned.length === 0 && selectedLotId && valid.has(selectedLotId)) {
-        return [selectedLotId];
-      }
-      return cleaned;
-    });
     if (selectedLotId) {
       setAnchorId((cur) => (cur && valid.has(cur) ? cur : selectedLotId));
     }
   }, [selectedLotId, project.lots]);
 
+  const validLotIds = new Set(project.lots.map((l) => l.id));
+  const selectedIds = selectedLotIds.filter((id) => validLotIds.has(id));
   const selectedLot = project.lots.find((l) => l.id === selectedLotId) ?? project.lots[0] ?? null;
   const activeSelection = selectedIds.length > 0 ? selectedIds : selectedLot ? [selectedLot.id] : [];
   const multiCount = activeSelection.length;
@@ -71,24 +62,20 @@ export const LotInspector: React.FC = () => {
       const i1 = allIds.indexOf(id);
       if (i0 >= 0 && i1 >= 0) {
         const [lo, hi] = i0 <= i1 ? [i0, i1] : [i1, i0];
-        setSelectedIds(allIds.slice(lo, hi + 1));
-        selectLot(id);
+        setSelectedLotIds(allIds.slice(lo, hi + 1));
+        selectLot(id, true);
         return;
       }
     }
     if (e.ctrlKey || e.metaKey) {
-      setSelectedIds((prev) => {
-        if (prev.includes(id)) {
-          const next = prev.filter((x) => x !== id);
-          return next.length > 0 ? next : [id];
-        }
-        return [...prev, id];
-      });
+      const next = selectedIds.includes(id)
+        ? selectedIds.filter((x) => x !== id)
+        : [...selectedIds, id];
+      setSelectedLotIds(next.length > 0 ? next : [id]);
       setAnchorId(id);
-      selectLot(id);
+      selectLot(id, true);
       return;
     }
-    setSelectedIds([id]);
     setAnchorId(id);
     selectLot(id);
   };
@@ -104,7 +91,6 @@ export const LotInspector: React.FC = () => {
       selectedIds.length > 1 && selectedIds.includes(targetId) ? selectedIds : [targetId];
     pasteLotStyle(targets);
     if (targets.length === 1) {
-      setSelectedIds([targetId]);
       setAnchorId(targetId);
     }
     setJustPasted(true);
@@ -124,7 +110,6 @@ export const LotInspector: React.FC = () => {
     const targets =
       selectedIds.length > 1 && selectedIds.includes(targetId) ? selectedIds : [targetId];
     removeLots(targets);
-    setSelectedIds([]);
   };
 
   const handleRestoreKmlLots = async () => {
@@ -233,7 +218,6 @@ export const LotInspector: React.FC = () => {
               <button
                 onClick={() => {
                   removeLots(activeSelection);
-                  setSelectedIds([]);
                 }}
                 className="px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/40 hover:bg-red-500/35 text-red-200"
               >

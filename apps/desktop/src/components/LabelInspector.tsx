@@ -26,12 +26,14 @@ export const LabelInspector: React.FC = () => {
     project,
     selectedLotId,
     selectedLabelId,
+    selectedLabelIds,
     currentFrame,
     trimStartFrame,
     trimEndFrame,
     availableFonts,
     copiedLabelStyle,
     selectLabel,
+    setSelectedLabelIds,
     addLabel,
     duplicateLabel,
     copyLabelStyle,
@@ -43,31 +45,20 @@ export const LabelInspector: React.FC = () => {
     addAvailableFont,
   } = useProjectStore();
 
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    selectedLabelId ? [selectedLabelId] : []
-  );
   const [anchorId, setAnchorId] = useState<string | null>(selectedLabelId);
   const [justCopiedId, setJustCopiedId] = useState<string | null>(null);
   const [justPastedId, setJustPastedId] = useState<string | null>(null);
 
-  // Keep local multi-selection synced when primary label changes externally (viewport/timeline click)
+  // Keep anchor synced when primary label changes externally
   useEffect(() => {
     const valid = new Set(project.labels.map((lb) => lb.id));
-    setSelectedIds((prev) => {
-      const cleaned = prev.filter((id) => valid.has(id));
-      if (selectedLabelId && valid.has(selectedLabelId) && !cleaned.includes(selectedLabelId)) {
-        return [selectedLabelId];
-      }
-      if (cleaned.length === 0 && selectedLabelId && valid.has(selectedLabelId)) {
-        return [selectedLabelId];
-      }
-      return cleaned;
-    });
     if (selectedLabelId) {
       setAnchorId((cur) => (cur && valid.has(cur) ? cur : selectedLabelId));
     }
   }, [selectedLabelId, project.labels]);
 
+  const validLabelIds = new Set(project.labels.map((lb) => lb.id));
+  const selectedIds = selectedLabelIds.filter((id) => validLabelIds.has(id));
   const selectedLabel =
     project.labels.find((lb) => lb.id === selectedLabelId) ?? project.labels[0] ?? null;
   const activeSelection =
@@ -88,24 +79,20 @@ export const LabelInspector: React.FC = () => {
       const i1 = allIds.indexOf(id);
       if (i0 >= 0 && i1 >= 0) {
         const [lo, hi] = i0 <= i1 ? [i0, i1] : [i1, i0];
-        setSelectedIds(allIds.slice(lo, hi + 1));
-        selectLabel(id);
+        setSelectedLabelIds(allIds.slice(lo, hi + 1));
+        selectLabel(id, true);
         return;
       }
     }
     if (e.ctrlKey || e.metaKey) {
-      setSelectedIds((prev) => {
-        if (prev.includes(id)) {
-          const next = prev.filter((x) => x !== id);
-          return next.length > 0 ? next : [id];
-        }
-        return [...prev, id];
-      });
+      const next = selectedIds.includes(id)
+        ? selectedIds.filter((x) => x !== id)
+        : [...selectedIds, id];
+      setSelectedLabelIds(next.length > 0 ? next : [id]);
       setAnchorId(id);
-      selectLabel(id);
+      selectLabel(id, true);
       return;
     }
-    setSelectedIds([id]);
     setAnchorId(id);
     selectLabel(id);
   };
@@ -120,7 +107,6 @@ export const LabelInspector: React.FC = () => {
     const targets = selectedIds.length > 1 && selectedIds.includes(id) ? selectedIds : [id];
     pasteLabelStyle(targets);
     if (targets.length === 1) {
-      setSelectedIds([id]);
       setAnchorId(id);
     }
     setJustPastedId(id);
@@ -139,7 +125,6 @@ export const LabelInspector: React.FC = () => {
   const handleDeleteLabels = (id: string) => {
     const targets = selectedIds.length > 1 && selectedIds.includes(id) ? selectedIds : [id];
     removeLabels(targets);
-    setSelectedIds([]);
   };
 
   const handleRestoreKmlLabels = () => {
@@ -298,7 +283,6 @@ export const LabelInspector: React.FC = () => {
               <button
                 onClick={() => {
                   removeLabels(activeSelection);
-                  setSelectedIds([]);
                 }}
                 className="px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/40 hover:bg-red-500/35 text-red-200"
               >

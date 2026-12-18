@@ -193,5 +193,7 @@ export interface LotProject {
   savedFrame?: number;
   savedTrimStartFrame?: number;
   savedTrimEndFrame?: number;
+  /** Optional saved "Trim Comp to Work Area" view window */
+  savedTrimmedViewRange?: { start: number; end: number } | null;
   mapSettings: MapProviderSettings;
 }

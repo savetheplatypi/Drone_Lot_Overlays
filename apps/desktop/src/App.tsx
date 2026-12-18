@@ -123,13 +123,21 @@ export const App: React.FC = () => {
     };
   }, [setAvailableFonts]);
 
-  // Global shortcuts: Spacebar (Play/Pause), Left/Right Arrow (Frame step), Ctrl+Z / Ctrl+Y (Undo/Redo)
+  // Global shortcuts: Spacebar (Play/Pause), Left/Right Arrow (Frame step), Delete (Remove selected), Ctrl+Z / Ctrl+Y (Undo/Redo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      const isNonTextInput =
+        target?.tagName === 'INPUT' &&
+        ['range', 'checkbox', 'radio', 'color', 'button'].includes(
+          (target as HTMLInputElement).type
+        );
       if (
         target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+        (target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          (target.tagName === 'INPUT' && !isNonTextInput))
       ) {
         return;
       }
@@ -137,6 +145,63 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         setHelpOpen(false);
         setSettingsOpen(false);
+        return;
+      }
+
+      // Delete / Backspace removes the currently selected Lot(s) or Label(s) (Undoable with Ctrl+Z)
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace')) {
+        const st = useProjectStore.getState();
+        const preferLabels =
+          st.timelineFocus === 'label' ||
+          (st.timelineFocus !== 'lot' && st.inspectorTab === 'labels');
+        const preferLots =
+          !preferLabels && (st.timelineFocus === 'lot' || st.inspectorTab === 'lots');
+
+        if (preferLabels) {
+          const validIds = new Set(st.project.labels.map((lb) => lb.id));
+          const rawTargets =
+            st.selectedLabelIds.length > 0
+              ? st.selectedLabelIds
+              : st.selectedLabelId
+                ? [st.selectedLabelId]
+                : [];
+          const targets = rawTargets.filter((id) => validIds.has(id));
+          if (targets.length > 0) {
+            e.preventDefault();
+            const first = st.project.labels.find((lb) => lb.id === targets[0]);
+            st.removeLabels(targets);
+            setStatusBanner(
+              targets.length === 1 && first
+                ? `Deleted label "${first.text}" (Ctrl+Z to undo)`
+                : `Deleted ${targets.length} labels (Ctrl+Z to undo)`
+            );
+            return;
+          }
+        } else if (preferLots) {
+          const validIds = new Set(st.project.lots.map((l) => l.id));
+          const rawTargets =
+            st.selectedLotIds.length > 0
+              ? st.selectedLotIds
+              : st.selectedLotId
+                ? [st.selectedLotId]
+                : [];
+          const targets = rawTargets.filter((id) => validIds.has(id));
+          if (targets.length > 0) {
+            e.preventDefault();
+            const first = st.project.lots.find((l) => l.id === targets[0]);
+            st.removeLots(targets);
+            setStatusBanner(
+              targets.length === 1 && first
+                ? `Deleted lot "${first.name}" (Ctrl+Z to undo)`
+                : `Deleted ${targets.length} lots (Ctrl+Z to undo)`
+            );
+            return;
+          }
+        }
+        return;
+      }
+
+      if (target && target.tagName === 'INPUT') {
         return;
       }
 
@@ -161,11 +226,14 @@ export const App: React.FC = () => {
         if (!st.project.sourceVideo) return;
         st.setIsPlaying(false);
         const step = e.shiftKey ? 10 : 1;
-        const maxF = Math.max(1, st.project.sourceVideo.frameCount - 1);
+        const minF = st.trimmedViewRange ? st.trimmedViewRange.start : 0;
+        const maxF = st.trimmedViewRange
+          ? st.trimmedViewRange.end
+          : Math.max(1, st.project.sourceVideo.frameCount - 1);
         const nextF =
           e.key === 'ArrowRight'
             ? Math.min(maxF, st.currentFrame + step)
-            : Math.max(0, st.currentFrame - step);
+            : Math.max(minF, st.currentFrame - step);
         st.setCurrentFrame(nextF, true);
         return;
       }
@@ -192,9 +260,12 @@ export const App: React.FC = () => {
           if (!st.project.sourceVideo) return;
           e.preventDefault();
           const f = st.currentFrame;
-          const maxF = Math.max(1, st.project.sourceVideo.frameCount - 1);
+          const minF = st.trimmedViewRange ? st.trimmedViewRange.start : 0;
+          const maxF = st.trimmedViewRange
+            ? st.trimmedViewRange.end
+            : Math.max(1, st.project.sourceVideo.frameCount - 1);
           if (lower === 'i') {
-            const nextIn = Math.max(0, Math.min(st.trimEndFrame - 2, f));
+            const nextIn = Math.max(minF, Math.min(st.trimEndFrame - 2, f));
             st.setTrimRange(nextIn, st.trimEndFrame);
             setStatusBanner(`Work Range In -> F${nextIn}`);
           } else {
@@ -361,6 +432,7 @@ export const App: React.FC = () => {
                 const summary = formatCalibrationSummary(cal);
                 setTrackProgress({ active: false, progress: 1, message: summary });
                 setStatusBanner(summary);
+                useProjectStore.getState().setIsPlaying(true);
               } else {
                 setTrackProgress({ active: false, progress: 0, message: '' });
               }
@@ -559,6 +631,7 @@ export const App: React.FC = () => {
           const summary = formatCalibrationSummary(cal);
           setTrackProgress({ active: false, progress: 1, message: summary });
           setStatusBanner(summary);
+          useProjectStore.getState().setIsPlaying(true);
           return;
         }
       } catch (err) {
@@ -621,6 +694,7 @@ export const App: React.FC = () => {
           setStatusBanner(
             `3D Track complete in ${st.result.elapsedSec}s (${st.result.numKeyframesRegistered}/${st.result.numKeyframesExtracted} keyframes, ${st.result.reprojectionErrorPx}px error).`
           );
+          useProjectStore.getState().setIsPlaying(true);
         }
       };
       setTimeout(poll, 500);
@@ -645,6 +719,7 @@ export const App: React.FC = () => {
       savedFrame: st.currentFrame,
       savedTrimStartFrame: st.trimStartFrame,
       savedTrimEndFrame: st.trimEndFrame,
+      savedTrimmedViewRange: st.trimmedViewRange,
     };
     await window.lotDesktop.writeJsonFile(target, payload);
     setProjectFilePath(target);

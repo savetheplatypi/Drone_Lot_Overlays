@@ -17,6 +17,8 @@ const TIMELINE_SHORTCUTS: ShortcutRow[] = [
   { keys: ['Shift', '← / →'], desc: 'Jump 10 frames backward / forward' },
   { keys: ['I', 'O'], desc: 'Set Work Range In / Out to playhead' },
   { keys: ['[', ']'], desc: 'Trim selected Lot or Label In / Out to playhead' },
+  { keys: ['Delete'], desc: 'Delete selected Lot(s) or Label(s) (Ctrl+Z to undo)' },
+  { keys: ['Drag Gold Bar ← / →'], desc: 'Slide Work Range along top ruler edge' },
   { keys: ['Drag Clip ← / →'], desc: 'Slide overlay timing along timeline' },
   { keys: ['Pull Clip ↑ / ↓'], desc: 'Reorder overlay stacking layer (mixes Lots & Labels)' },
   { keys: ['Drag Top Border'], desc: 'Resize timeline panel height' },

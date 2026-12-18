@@ -297,13 +297,24 @@ export const VideoViewport: React.FC = () => {
       const st = useProjectStore.getState();
       const vMeta = st.project.sourceVideo;
       if (vMeta) {
-        const targetSec = st.currentFrame / vMeta.fps;
+        const maxF = Math.max(1, vMeta.frameCount - 1);
+        const viewStart = st.trimmedViewRange ? st.trimmedViewRange.start : 0;
+        const viewEnd = st.trimmedViewRange ? st.trimmedViewRange.end : maxF;
+        let startFrame = st.currentFrame;
+        if (st.trimmedViewRange && (startFrame < viewStart || startFrame >= viewEnd)) {
+          startFrame = viewStart;
+          st.setCurrentFrame(startFrame, false);
+        } else if (!st.trimmedViewRange && startFrame >= maxF) {
+          startFrame = st.trimStartFrame < maxF ? st.trimStartFrame : 0;
+          st.setCurrentFrame(startFrame, false);
+        }
+        const targetSec = startFrame / vMeta.fps;
         if (vid.readyState >= 1 && Math.abs(vid.currentTime - targetSec) > 0.02) {
           vid.currentTime = targetSec;
         }
         // Only loop inside Work Range if playback started inside [trimStartFrame, trimEndFrame]
         loopWorkRangeRef.current =
-          st.currentFrame >= st.trimStartFrame && st.currentFrame < st.trimEndFrame;
+          startFrame >= st.trimStartFrame && startFrame < st.trimEndFrame;
       }
       vid.play().catch(() => setIsPlaying(false));
     } else {
@@ -337,9 +348,14 @@ export const VideoViewport: React.FC = () => {
       if (st.isPlaying && vid && vMeta && !vid.paused && vid.readyState >= 2) {
         activeFrame = Math.round(vid.currentTime * vMeta.fps);
         const maxF = Math.max(1, vMeta.frameCount - 1);
+        const viewStart = st.trimmedViewRange ? st.trimmedViewRange.start : 0;
+        const viewEnd = st.trimmedViewRange ? st.trimmedViewRange.end : maxF;
         if (loopWorkRangeRef.current && activeFrame >= st.trimEndFrame) {
           activeFrame = st.trimStartFrame;
           vid.currentTime = st.trimStartFrame / vMeta.fps;
+        } else if (st.trimmedViewRange && (activeFrame >= viewEnd || activeFrame < viewStart)) {
+          activeFrame = viewStart;
+          vid.currentTime = viewStart / vMeta.fps;
         } else if (activeFrame >= maxF) {
           st.setIsPlaying(false);
         }
@@ -879,6 +895,9 @@ export const VideoViewport: React.FC = () => {
                   const vMeta = st.project.sourceVideo;
                   if (vMeta && st.currentFrame > 0) {
                     e.currentTarget.currentTime = st.currentFrame / vMeta.fps;
+                  }
+                  if (st.isPlaying && e.currentTarget.paused) {
+                    e.currentTarget.play().catch(() => {});
                   }
                 }}
                 className={`absolute inset-0 w-full h-full object-contain pointer-events-none ${
