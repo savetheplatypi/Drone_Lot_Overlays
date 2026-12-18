@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Film, Pause, Play, Scissors } from 'lucide-react';
 import { getUnifiedTimelineOrder, useProjectStore } from '../store/projectStore';
 
@@ -57,6 +57,31 @@ export const TimelineBar: React.FC = () => {
   const [drag, setDrag] = useState<DragAction | null>(null);
   const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null);
   const [timelineHeight, setTimelineHeight] = useState(208);
+
+  // Auto-scroll and center the newly selected Lot or Label track row in the lower timeline
+  // whenever the user selects a layer in the 3D viewport or right inspector!
+  useEffect(() => {
+    if (drag) return;
+    const container = listContainerRef.current;
+    if (!container) return;
+    let targetKey: string | null = null;
+    if (timelineFocus === 'label' && selectedLabelId) {
+      targetKey = `label:${selectedLabelId}`;
+    } else if (timelineFocus === 'lot' && selectedLotId) {
+      targetKey = `lot:${selectedLotId}`;
+    } else if (inspectorTab === 'labels' && selectedLabelId) {
+      targetKey = `label:${selectedLabelId}`;
+    } else if (inspectorTab === 'lots' && selectedLotId) {
+      targetKey = `lot:${selectedLotId}`;
+    }
+    if (!targetKey) return;
+    const rowEl = container.querySelector<HTMLElement>(
+      `[data-track-key="${CSS.escape(targetKey)}"]`
+    );
+    if (rowEl) {
+      rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [selectedLotId, selectedLabelId, timelineFocus, inspectorTab]);
 
   const beginHeightResize = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -432,11 +457,13 @@ export const TimelineBar: React.FC = () => {
             if (lot) {
               const leftPct = toPct(lot.animation.inFrame);
               const widthPct = Math.max(1.5, toPct(lot.animation.outFrame) - leftPct);
-              const isSelected = inspectorTab === 'lots' && selectedLotId === lot.id;
+              const isSelected =
+                (inspectorTab === 'lots' || timelineFocus === 'lot') && selectedLotId === lot.id;
               return (
                 <div
                   key={itemKey}
                   data-track-row={idx}
+                  data-track-key={itemKey}
                   onPointerDown={(e) =>
                     beginDrag(e, {
                       kind: 'lot',
@@ -565,11 +592,14 @@ export const TimelineBar: React.FC = () => {
             if (lb) {
               const leftPct = toPct(lb.animation.inFrame);
               const widthPct = Math.max(1.5, toPct(lb.animation.outFrame) - leftPct);
-              const isSelected = inspectorTab === 'labels' && selectedLabelId === lb.id;
+              const isSelected =
+                (inspectorTab === 'labels' || timelineFocus === 'label') &&
+                selectedLabelId === lb.id;
               return (
                 <div
                   key={itemKey}
                   data-track-row={idx}
+                  data-track-key={itemKey}
                   onPointerDown={(e) =>
                     beginDrag(e, {
                       kind: 'label',

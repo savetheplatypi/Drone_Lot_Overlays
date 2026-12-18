@@ -14,6 +14,12 @@ import type {
 import type { TerrainHeightGrid } from '../three/TerrainMeshLayer';
 import { computeCameraFacingYawDeg } from '../utils/kmlLabels';
 
+export interface LotStyleClipboard {
+  style: LotFeature['style'];
+  animationPreset: LotFeature['animation']['preset'];
+  transitionFrames: number;
+}
+
 export interface LabelStyleClipboard {
   mode: AnimatedLabel['mode'];
   fontFamily: string;
@@ -126,6 +132,10 @@ export interface AppState {
   trackProgress: { active: boolean; progress: number; message: string; error?: string | null };
   /** Loaded custom/system fonts */
   availableFonts: string[];
+  /** Copied lot style clipboard for 1-click Copy Style / Paste Style */
+  copiedLotStyle: LotStyleClipboard | null;
+  /** Original KML lots snapshot for instant 1-click Restore KML */
+  kmlLotsBackup: LotFeature[];
   /** Copied label style clipboard for 1-click Copy Style / Paste Style */
   copiedLabelStyle: LabelStyleClipboard | null;
   /** Shared 3D DEM heightfield grid for terrain depth occlusion & interior lot draping */
@@ -158,8 +168,13 @@ export interface AppState {
   // Lots
   selectLot: (id: string | null) => void;
   updateLot: (id: string, patch: Partial<LotFeature>) => void;
+  setLotsVisibility: (ids: string[], visible: boolean) => void;
   updateLotStyle: (id: string, patch: Partial<LotFeature['style']>) => void;
   updateLotAnimation: (id: string, patch: Partial<LotFeature['animation']>) => void;
+  copyLotStyle: (id: string) => void;
+  pasteLotStyle: (idOrIds: string | string[]) => void;
+  removeLots: (ids: string[]) => void;
+  restoreKmlLots: (fallbackLots?: LotFeature[]) => void;
   moveLotOrder: (id: string, direction: 'up' | 'down') => void;
 
   // Labels
@@ -167,10 +182,12 @@ export interface AppState {
   addLabel: (label: AnimatedLabel) => void;
   duplicateLabel: (id: string) => void;
   copyLabelStyle: (id: string) => void;
-  pasteLabelStyle: (id: string) => void;
+  pasteLabelStyle: (idOrIds: string | string[]) => void;
   updateLabel: (id: string, patch: Partial<AnimatedLabel>) => void;
+  setLabelsVisibility: (ids: string[], visible: boolean) => void;
   updateLabelAnimation: (id: string, patch: Partial<AnimatedLabel['animation']>) => void;
   removeLabel: (id: string) => void;
+  removeLabels: (ids: string[]) => void;
   moveLabelOrder: (id: string, direction: 'up' | 'down') => void;
   /** Unified move up/down mixing lots and labels freely ("lot:<id>" | "label:<id>") */
   moveTimelineItem: (key: string, direction: 'up' | 'down') => void;
@@ -227,6 +244,8 @@ export const useProjectStore = create<AppState>((set) => ({
   inspectorTab: 'align',
   trackProgress: { active: false, progress: 0, message: '' },
   availableFonts: ['Georgia', 'Times New Roman', 'Garamond', 'Segoe UI', 'Arial', 'Helvetica Neue'],
+  copiedLotStyle: null,
+  kmlLotsBackup: [],
   copiedLabelStyle: null,
   terrainGrid: null,
 
@@ -279,6 +298,7 @@ export const useProjectStore = create<AppState>((set) => ({
       pendingLandmark: null,
       inspectorTab: 'align',
       trackProgress: { active: false, progress: 0, message: '' },
+      kmlLotsBackup: [],
       terrainGrid: null,
     })),
   setProjectFilePath: (filePath) => set({ projectFilePath: filePath }),
@@ -342,6 +362,11 @@ export const useProjectStore = create<AppState>((set) => ({
       return {
         selectedLotId: firstVisLot?.id ?? null,
         selectedLabelId: firstVisLabel?.id ?? null,
+        kmlLotsBackup: lots.map((l) => ({
+          ...l,
+          style: { ...l.style },
+          animation: { ...l.animation },
+        })),
         project: {
           ...s.project,
           kmlSourcePath: kmlPath,
@@ -414,6 +439,19 @@ export const useProjectStore = create<AppState>((set) => ({
         lots: s.project.lots.map((l) => (l.id === id ? { ...l, ...patch } : l)),
       },
     })),
+  setLotsVisibility: (ids, visible) =>
+    set((s) => {
+      if (ids.length === 0) return s;
+      const targetSet = new Set(ids);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: {
+          ...s.project,
+          lots: s.project.lots.map((l) => (targetSet.has(l.id) ? { ...l, visible } : l)),
+        },
+      };
+    }),
   updateLotStyle: (id, patch) =>
     set((s) => ({
       project: {
@@ -432,6 +470,105 @@ export const useProjectStore = create<AppState>((set) => ({
         ),
       },
     })),
+  copyLotStyle: (id) =>
+    set((s) => {
+      const src = s.project.lots.find((l) => l.id === id);
+      if (!src) return s;
+      return {
+        copiedLotStyle: {
+          style: { ...src.style },
+          animationPreset: src.animation.preset,
+          transitionFrames: src.animation.transitionFrames,
+        },
+      };
+    }),
+  pasteLotStyle: (idOrIds) =>
+    set((s) => {
+      const copied = s.copiedLotStyle;
+      if (!copied) return s;
+      const ids = Array.isArray(idOrIds) ? idOrIds : [idOrIds];
+      if (ids.length === 0) return s;
+      const targetSet = new Set(ids);
+      const primaryId = ids[ids.length - 1];
+      if (!s.project.lots.some((l) => targetSet.has(l.id))) return s;
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        selectedLotId: primaryId,
+        timelineFocus: 'lot',
+        project: {
+          ...s.project,
+          lots: s.project.lots.map((l) =>
+            targetSet.has(l.id)
+              ? {
+                  ...l,
+                  style: { ...copied.style },
+                  animation: {
+                    ...l.animation,
+                    preset: copied.animationPreset,
+                    transitionFrames: copied.transitionFrames,
+                  },
+                }
+              : l
+          ),
+        },
+      };
+    }),
+  removeLots: (ids) =>
+    set((s) => {
+      if (ids.length === 0) return s;
+      const removeSet = new Set(ids);
+      const nextLots = s.project.lots.filter((l) => !removeSet.has(l.id));
+      const nextSelected =
+        s.selectedLotId && !removeSet.has(s.selectedLotId)
+          ? s.selectedLotId
+          : (nextLots.find((l) => l.visible)?.id ?? nextLots[0]?.id ?? null);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        selectedLotId: nextSelected,
+        project: {
+          ...s.project,
+          lots: nextLots,
+          timelineOrder: (s.project.timelineOrder ?? []).filter(
+            (k) => !(k.startsWith('lot:') && removeSet.has(k.slice(4)))
+          ),
+        },
+      };
+    }),
+  restoreKmlLots: (fallbackLots) =>
+    set((s) => {
+      const sourcePool =
+        fallbackLots && fallbackLots.length > 0 ? fallbackLots : s.kmlLotsBackup;
+      if (sourcePool.length === 0) return s;
+      const existingNames = new Set(s.project.lots.map((l) => l.name));
+      const missing = sourcePool.filter((l) => !existingNames.has(l.name));
+      if (missing.length === 0) return s;
+      const maxF = s.project.sourceVideo
+        ? Math.max(1, s.project.sourceVideo.frameCount - 1)
+        : s.trimEndFrame;
+      const restored = missing.map((l) => ({
+        ...l,
+        style: { ...l.style },
+        animation: { ...l.animation, inFrame: 0, outFrame: maxF },
+      }));
+      const nextLots = [...s.project.lots, ...restored];
+      const nextOrder = [
+        ...getUnifiedTimelineOrder(s.project),
+        ...restored.map((l) => `lot:${l.id}`),
+      ];
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        selectedLotId: restored[0]?.id ?? s.selectedLotId,
+        timelineFocus: 'lot',
+        project: {
+          ...s.project,
+          lots: nextLots,
+          timelineOrder: nextOrder,
+        },
+      };
+    }),
   moveLotOrder: (id, direction) =>
     set((s) => {
       const idx = s.project.lots.findIndex((l) => l.id === id);
@@ -531,21 +668,24 @@ export const useProjectStore = create<AppState>((set) => ({
         },
       };
     }),
-  pasteLabelStyle: (id) =>
+  pasteLabelStyle: (idOrIds) =>
     set((s) => {
       const style = s.copiedLabelStyle;
       if (!style) return s;
-      const exists = s.project.labels.some((lb) => lb.id === id);
-      if (!exists) return s;
+      const ids = Array.isArray(idOrIds) ? idOrIds : [idOrIds];
+      if (ids.length === 0) return s;
+      const targetSet = new Set(ids);
+      const primaryId = ids[ids.length - 1];
+      if (!s.project.labels.some((lb) => targetSet.has(lb.id))) return s;
       return {
         undoStack: [...s.undoStack.slice(-39), s.project],
         redoStack: [],
-        selectedLabelId: id,
+        selectedLabelId: primaryId,
         timelineFocus: 'label',
         project: {
           ...s.project,
           labels: s.project.labels.map((lb) =>
-            lb.id === id
+            targetSet.has(lb.id)
               ? {
                   ...lb,
                   mode: style.mode,
@@ -584,6 +724,19 @@ export const useProjectStore = create<AppState>((set) => ({
         labels: s.project.labels.map((lb) => (lb.id === id ? { ...lb, ...patch } : lb)),
       },
     })),
+  setLabelsVisibility: (ids, visible) =>
+    set((s) => {
+      if (ids.length === 0) return s;
+      const targetSet = new Set(ids);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        project: {
+          ...s.project,
+          labels: s.project.labels.map((lb) => (targetSet.has(lb.id) ? { ...lb, visible } : lb)),
+        },
+      };
+    }),
   updateLabelAnimation: (id, patch) =>
     set((s) => ({
       project: {
@@ -603,6 +756,28 @@ export const useProjectStore = create<AppState>((set) => ({
         labels: s.project.labels.filter((lb) => lb.id !== id),
       },
     })),
+  removeLabels: (ids) =>
+    set((s) => {
+      if (ids.length === 0) return s;
+      const removeSet = new Set(ids);
+      const nextLabels = s.project.labels.filter((lb) => !removeSet.has(lb.id));
+      const nextSelected =
+        s.selectedLabelId && !removeSet.has(s.selectedLabelId)
+          ? s.selectedLabelId
+          : (nextLabels.find((lb) => lb.visible !== false)?.id ?? nextLabels[0]?.id ?? null);
+      return {
+        undoStack: [...s.undoStack.slice(-39), s.project],
+        redoStack: [],
+        selectedLabelId: nextSelected,
+        project: {
+          ...s.project,
+          labels: nextLabels,
+          timelineOrder: (s.project.timelineOrder ?? []).filter(
+            (k) => !(k.startsWith('label:') && removeSet.has(k.slice(6)))
+          ),
+        },
+      };
+    }),
   moveLabelOrder: (id, direction) =>
     set((s) => {
       const idx = s.project.labels.findIndex((lb) => lb.id === id);

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ClipboardCheck,
   ClipboardCopy,
@@ -37,22 +37,78 @@ export const LabelInspector: React.FC = () => {
     copyLabelStyle,
     pasteLabelStyle,
     updateLabel,
+    setLabelsVisibility,
     updateLabelAnimation,
-    removeLabel,
+    removeLabels,
     addAvailableFont,
   } = useProjectStore();
 
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    selectedLabelId ? [selectedLabelId] : []
+  );
+  const [anchorId, setAnchorId] = useState<string | null>(selectedLabelId);
   const [justCopiedId, setJustCopiedId] = useState<string | null>(null);
   const [justPastedId, setJustPastedId] = useState<string | null>(null);
 
+  // Keep local multi-selection synced when primary label changes externally (viewport/timeline click)
+  useEffect(() => {
+    const valid = new Set(project.labels.map((lb) => lb.id));
+    setSelectedIds((prev) => {
+      const cleaned = prev.filter((id) => valid.has(id));
+      if (selectedLabelId && valid.has(selectedLabelId) && !cleaned.includes(selectedLabelId)) {
+        return [selectedLabelId];
+      }
+      if (cleaned.length === 0 && selectedLabelId && valid.has(selectedLabelId)) {
+        return [selectedLabelId];
+      }
+      return cleaned;
+    });
+    if (selectedLabelId) {
+      setAnchorId((cur) => (cur && valid.has(cur) ? cur : selectedLabelId));
+    }
+  }, [selectedLabelId, project.labels]);
+
   const selectedLabel =
     project.labels.find((lb) => lb.id === selectedLabelId) ?? project.labels[0] ?? null;
+  const activeSelection =
+    selectedIds.length > 0 ? selectedIds : selectedLabel ? [selectedLabel.id] : [];
+  const multiCount = activeSelection.length;
   const linkedLot = selectedLabel?.lotId
     ? project.lots.find((l) => l.id === selectedLabel.lotId) ?? null
     : null;
   const selectedLot =
     linkedLot ?? project.lots.find((l) => l.id === selectedLotId) ?? project.lots[0] ?? null;
   const kmlPoints = project.kmlPoints ?? [];
+
+  const handleRowClick = (e: React.MouseEvent, id: string) => {
+    const allIds = project.labels.map((lb) => lb.id);
+    if (e.shiftKey) {
+      const base = anchorId && allIds.includes(anchorId) ? anchorId : selectedLabel?.id ?? id;
+      const i0 = allIds.indexOf(base);
+      const i1 = allIds.indexOf(id);
+      if (i0 >= 0 && i1 >= 0) {
+        const [lo, hi] = i0 <= i1 ? [i0, i1] : [i1, i0];
+        setSelectedIds(allIds.slice(lo, hi + 1));
+        selectLabel(id);
+        return;
+      }
+    }
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedIds((prev) => {
+        if (prev.includes(id)) {
+          const next = prev.filter((x) => x !== id);
+          return next.length > 0 ? next : [id];
+        }
+        return [...prev, id];
+      });
+      setAnchorId(id);
+      selectLabel(id);
+      return;
+    }
+    setSelectedIds([id]);
+    setAnchorId(id);
+    selectLabel(id);
+  };
 
   const handleCopyStyle = (id: string) => {
     copyLabelStyle(id);
@@ -61,9 +117,29 @@ export const LabelInspector: React.FC = () => {
   };
 
   const handlePasteStyle = (id: string) => {
-    pasteLabelStyle(id);
+    const targets = selectedIds.length > 1 && selectedIds.includes(id) ? selectedIds : [id];
+    pasteLabelStyle(targets);
+    if (targets.length === 1) {
+      setSelectedIds([id]);
+      setAnchorId(id);
+    }
     setJustPastedId(id);
     window.setTimeout(() => setJustPastedId((cur) => (cur === id ? null : cur)), 1200);
+  };
+
+  const handleToggleVisibility = (lb: AnimatedLabel) => {
+    const nextVis = lb.visible === false;
+    if (selectedIds.length > 1 && selectedIds.includes(lb.id)) {
+      setLabelsVisibility(selectedIds, nextVis);
+    } else {
+      updateLabel(lb.id, { visible: nextVis });
+    }
+  };
+
+  const handleDeleteLabels = (id: string) => {
+    const targets = selectedIds.length > 1 && selectedIds.includes(id) ? selectedIds : [id];
+    removeLabels(targets);
+    setSelectedIds([]);
   };
 
   const handleRestoreKmlLabels = () => {
@@ -171,7 +247,7 @@ export const LabelInspector: React.FC = () => {
       </div>
 
       {/* Labels List (Auto-Imported from KML + Custom Labels) */}
-      <div className="space-y-1">
+      <div className="space-y-1.5 select-none">
         <div className="flex items-center justify-between">
           <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
             <Type className="w-3.5 h-3.5" />
@@ -188,6 +264,50 @@ export const LabelInspector: React.FC = () => {
             </button>
           )}
         </div>
+
+        {/* Multi-Select Batch Action Strip */}
+        {multiCount > 1 && (
+          <div className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-indigo-500/15 border border-indigo-400/40 text-[10px]">
+            <span className="text-indigo-200 font-semibold">{multiCount} selected</span>
+            <div className="flex items-center gap-1">
+              {(() => {
+                const anyHidden = project.labels.some(
+                  (lb) => activeSelection.includes(lb.id) && lb.visible === false
+                );
+                return (
+                  <button
+                    onClick={() => setLabelsVisibility(activeSelection, anyHidden)}
+                    className="px-1.5 py-0.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-200"
+                    title={anyHidden ? 'Show all selected labels' : 'Hide all selected labels'}
+                  >
+                    {anyHidden ? 'Show All' : 'Hide All'}
+                  </button>
+                );
+              })()}
+              <button
+                disabled={!copiedLabelStyle}
+                onClick={() => {
+                  pasteLabelStyle(activeSelection);
+                  setJustPastedId(activeSelection[activeSelection.length - 1] ?? null);
+                  window.setTimeout(() => setJustPastedId(null), 1200);
+                }}
+                className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/45 hover:bg-amber-500/35 text-amber-200 disabled:opacity-35"
+              >
+                Paste Style
+              </button>
+              <button
+                onClick={() => {
+                  removeLabels(activeSelection);
+                  setSelectedIds([]);
+                }}
+                className="px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/40 hover:bg-red-500/35 text-red-200"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        )}
+
         {project.labels.length === 0 ? (
           <p className="text-[11px] text-slate-400 py-2">
             Add an underlined <b>Callout Label</b> or <b>3D Ground Text</b>, or load a KML/KMZ to
@@ -197,14 +317,19 @@ export const LabelInspector: React.FC = () => {
           <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
             {project.labels.map((lb) => {
               const isVisible = lb.visible !== false;
+              const isPrimary = selectedLabel?.id === lb.id;
+              const isInMulti = activeSelection.includes(lb.id);
               return (
                 <div
                   key={lb.id}
-                  onClick={() => selectLabel(lb.id)}
+                  onClick={(e) => handleRowClick(e, lb.id)}
+                  title="Click to select · Shift+Click for range · Ctrl+Click to multi-select"
                   className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded cursor-pointer border transition ${
-                    selectedLabel?.id === lb.id
-                      ? 'bg-red-500/15 border-red-500/50 text-white'
-                      : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
+                    isPrimary
+                      ? 'bg-red-500/15 border-red-500/60 text-white'
+                      : isInMulti
+                        ? 'bg-indigo-500/15 border-indigo-400/55 text-white'
+                        : 'bg-surface border-border text-slate-300 hover:bg-slate-800'
                   } ${!isVisible ? 'opacity-55' : ''}`}
                 >
                   <div className="truncate min-w-0">
@@ -220,9 +345,17 @@ export const LabelInspector: React.FC = () => {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        updateLabel(lb.id, { visible: !isVisible });
+                        handleToggleVisibility(lb);
                       }}
-                      title={isVisible ? 'Hide label' : 'Show label'}
+                      title={
+                        multiCount > 1 && isInMulti
+                          ? isVisible
+                            ? `Hide ${multiCount} selected labels`
+                            : `Show ${multiCount} selected labels`
+                          : isVisible
+                            ? 'Hide label'
+                            : 'Show label'
+                      }
                       className={`p-1 ${
                         isVisible
                           ? 'text-slate-300 hover:text-white'
@@ -257,7 +390,9 @@ export const LabelInspector: React.FC = () => {
                       }}
                       title={
                         copiedLabelStyle
-                          ? 'Paste copied style onto this label (keeps text, GPS position & timing)'
+                          ? multiCount > 1 && isInMulti
+                            ? `Paste style onto ${multiCount} selected labels`
+                            : 'Paste copied style onto this label (keeps text, GPS position & timing)'
                           : 'Copy a label style first to enable Paste Style'
                       }
                       className={`p-1 disabled:opacity-25 ${
@@ -283,9 +418,13 @@ export const LabelInspector: React.FC = () => {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        removeLabel(lb.id);
+                        handleDeleteLabels(lb.id);
                       }}
-                      title="Delete label"
+                      title={
+                        multiCount > 1 && isInMulti
+                          ? `Delete ${multiCount} selected labels`
+                          : 'Delete label'
+                      }
                       className="p-1 text-slate-500 hover:text-red-400"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -329,10 +468,18 @@ export const LabelInspector: React.FC = () => {
                     ? 'bg-amber-500/15 border-amber-500/50 hover:bg-amber-500/25 text-amber-200'
                     : 'bg-surface border-border text-slate-400'
               }`}
-              title="Apply copied style onto this label without changing its text, position, or In/Out"
+              title={
+                multiCount > 1
+                  ? `Apply copied style onto all ${multiCount} selected labels`
+                  : 'Apply copied style onto this label without changing its text, position, or In/Out'
+              }
             >
               <ClipboardPaste className="w-3 h-3" />
-              {justPastedId === selectedLabel.id ? 'Pasted!' : 'Paste Style'}
+              {justPastedId === selectedLabel.id
+                ? 'Pasted!'
+                : multiCount > 1
+                  ? `Paste (${multiCount})`
+                  : 'Paste Style'}
             </button>
             <button
               onClick={() => duplicateLabel(selectedLabel.id)}
