@@ -50,10 +50,6 @@ export function buildLabelFromKmlPoint(
   }
 ): AnimatedLabel {
   const distFromOrigin = Math.hypot(pt.enu[0], pt.enu[1]);
-  const smartScale =
-    distFromOrigin > 800
-      ? Math.min(8.0, Math.max(1.5, Number((distFromOrigin / 320).toFixed(1))))
-      : 1.0;
 
   let nearestLotId: string | null = null;
   let bestDist = 180;
@@ -77,7 +73,8 @@ export function buildLabelFromKmlPoint(
     rotationDeg: opts.facingYawDeg,
     pitchDeg: 65,
     rollDeg: 0,
-    scale: smartScale,
+    scale: 1.0,
+    autoScaleByDistance: true,
     fontFamily: 'Georgia',
     fontWeight: 500,
     fontItalic: false,

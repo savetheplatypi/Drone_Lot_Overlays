@@ -144,7 +144,12 @@ export class GeospatialScene {
     calloutCtx?: CanvasRenderingContext2D | null
   ): void {
     this.lotLayer.updateFrame(lots, frameIndex, this.width, this.height);
-    this.labelLayer.update3dFrame(labels, frameIndex);
+    this.labelLayer.update3dFrame(
+      labels,
+      frameIndex,
+      this.camera.position,
+      this.worldGroup.matrixWorld
+    );
     this.renderer.render(this.scene, this.camera);
 
     if (calloutCtx) {

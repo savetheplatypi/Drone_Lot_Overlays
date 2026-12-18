@@ -30,6 +30,7 @@ export interface LabelStyleClipboard {
   accentColor: string;
   dotColor: string;
   scale: number;
+  autoScaleByDistance?: boolean;
   rotationDeg: number;
   pitchDeg?: number;
   rollDeg?: number;
@@ -658,6 +659,7 @@ export const useProjectStore = create<AppState>((set) => ({
           accentColor: src.accentColor,
           dotColor: src.dotColor,
           scale: src.scale,
+          autoScaleByDistance: src.autoScaleByDistance,
           rotationDeg: src.rotationDeg,
           pitchDeg: src.pitchDeg,
           rollDeg: src.rollDeg,
@@ -697,6 +699,7 @@ export const useProjectStore = create<AppState>((set) => ({
                   accentColor: style.accentColor,
                   dotColor: style.dotColor,
                   scale: style.scale,
+                  autoScaleByDistance: style.autoScaleByDistance,
                   rotationDeg: style.rotationDeg,
                   pitchDeg: style.pitchDeg,
                   rollDeg: style.rollDeg,

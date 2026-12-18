@@ -99,6 +99,7 @@ export async function runAlphaExport(opts: AlphaExportOptions): Promise<{
       );
       const anyLabelVisible = project.labels.some(
         (lb) =>
+          lb.visible !== false &&
           computeAnimationFactor(
             fIdx,
             lb.animation.inFrame,

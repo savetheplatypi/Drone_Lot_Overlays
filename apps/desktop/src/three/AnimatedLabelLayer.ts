@@ -255,7 +255,15 @@ export class AnimatedLabelLayer {
     }
   }
 
-  public update3dFrame(labels: AnimatedLabel[], frameIndex: number): void {
+  public update3dFrame(
+    labels: AnimatedLabel[],
+    frameIndex: number,
+    cameraPositionWorld?: THREE.Vector3,
+    worldGroupMatrixWorld?: THREE.Matrix4
+  ): void {
+    const tmpWorldPos = new THREE.Vector3();
+    const REF_DIST_M = 260;
+
     for (let idx = 0; idx < labels.length; idx++) {
       const label = labels[idx];
       const entry = this.planeMeshes.get(label.id);
@@ -266,6 +274,18 @@ export class AnimatedLabelLayer {
         entry.mesh.visible = false;
         entry.mat.opacity = 0;
         continue;
+      }
+
+      // Dynamic camera-distance compensation: foreground lots (<= 260m) keep pure 3D world scale,
+      // while distant landmarks (e.g. mountain peaks 4-9km away) automatically scale with camera
+      // distance so 100% scale stays crisp and readable at any range!
+      if (label.autoScaleByDistance !== false && cameraPositionWorld && worldGroupMatrixWorld) {
+        tmpWorldPos.copy(entry.mesh.position).applyMatrix4(worldGroupMatrixWorld);
+        const dist = cameraPositionWorld.distanceTo(tmpWorldPos);
+        const distFactor = dist <= REF_DIST_M ? 1.0 : 1.0 + 0.75 * (dist / REF_DIST_M - 1.0);
+        entry.mesh.scale.setScalar(distFactor);
+      } else {
+        entry.mesh.scale.setScalar(1.0);
       }
 
       const factor = computeAnimationFactor(

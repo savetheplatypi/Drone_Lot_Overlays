@@ -653,8 +653,8 @@ export const LabelInspector: React.FC = () => {
             </label>
           </div>
 
-          {/* Scale, Rotation, and 3D Offset */}
-          <div className="space-y-1">
+          {/* Scale, Distance Scaling, Rotation, and 3D Offset */}
+          <div className="space-y-1.5">
             <div className="flex justify-between">
               <span className="text-slate-300">Scale</span>
               <span className="font-mono text-slate-400">
@@ -670,6 +670,17 @@ export const LabelInspector: React.FC = () => {
               onChange={(e) => updateLabel(selectedLabel.id, { scale: parseFloat(e.target.value) })}
               className="w-full h-1.5"
             />
+            <label className="flex items-center justify-between cursor-pointer text-[11px] text-slate-300 pt-0.5">
+              <span>Auto-Scale by Camera Distance</span>
+              <input
+                type="checkbox"
+                checked={selectedLabel.autoScaleByDistance !== false}
+                onChange={(e) =>
+                  updateLabel(selectedLabel.id, { autoScaleByDistance: e.target.checked })
+                }
+                className="rounded"
+              />
+            </label>
           </div>
 
           {/* Ground Clamping & 1-Click Snap to Lot / KML Placemark */}

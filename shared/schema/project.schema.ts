@@ -154,6 +154,8 @@ export interface AnimatedLabel {
   rollDeg?: number;
   /** Scale multiplier for ground_plane_3d world size or callout size */
   scale: number;
+  /** When true (default), automatically scales distant labels proportionally with camera distance so far peaks stay crisp at 100% */
+  autoScaleByDistance?: boolean;
   fontFamily: string;
   fontWeight: number;
   fontItalic: boolean;
