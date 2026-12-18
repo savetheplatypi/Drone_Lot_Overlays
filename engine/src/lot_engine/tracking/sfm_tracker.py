@@ -133,7 +133,7 @@ def _extract_keyframes_ffmpeg(
             f"{duration_sec:.6f}",
             "-vf",
             vf,
-            "-vsync",
+            "-fps_mode",
             "vfr",
             "-q:v",
             "2",

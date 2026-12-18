@@ -71,6 +71,7 @@ export const VideoViewport: React.FC = () => {
     terrainGrid,
     proxyVideoPath,
     proxyLoading,
+    proxyProgress,
     currentFrame,
     seekNonce,
     isPlaying,
@@ -140,6 +141,11 @@ export const VideoViewport: React.FC = () => {
   useEffect(() => {
     if (!videoMeta?.path) {
       setPosterUrl(null);
+      setTopoContours([]);
+      setProjectedPins([]);
+      setShowTopo(false);
+      setShowPins(false);
+      setCheckerboardAlpha(false);
       return;
     }
     let cancelled = false;
@@ -838,7 +844,7 @@ export const VideoViewport: React.FC = () => {
             {proxyLoading && (
               <div className="absolute top-3 left-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/75 border border-slate-700 text-xs text-slate-200 backdrop-blur">
                 <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
-                Optimizing GPU 60fps proxy (cached for instant reopen)...
+                Optimizing 60fps proxy ({Math.round(proxyProgress * 100)}%) — cached for instant reopen...
               </div>
             )}
 

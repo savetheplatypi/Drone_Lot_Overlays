@@ -31,6 +31,7 @@ const VIEWPORT_SHORTCUTS: ShortcutRow[] = [
 ];
 
 const PROJECT_SHORTCUTS: ShortcutRow[] = [
+  { keys: ['Ctrl', 'N'], desc: 'New blank project (reset workspace)' },
   { keys: ['Ctrl', 'S'], desc: 'Save .lotproj (keeps playhead & Work Range)' },
   { keys: ['Ctrl', 'Z'], desc: 'Undo' },
   { keys: ['Ctrl', 'Y'], desc: 'Redo (or Ctrl + Shift + Z)' },

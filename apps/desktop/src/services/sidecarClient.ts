@@ -46,6 +46,52 @@ export async function generatePreviewProxy(videoPath: string): Promise<{ proxyPa
   return postJson<{ proxyPath: string }>('/proxy/generate', { videoPath });
 }
 
+export interface ProxyStatusResponse {
+  jobId: string;
+  status: 'running' | 'completed' | 'failed';
+  progress: number;
+  message: string;
+  proxyPath?: string | null;
+  cached?: boolean;
+  error?: string | null;
+}
+
+export async function startProxyJob(videoPath: string, maxWidth = 1280): Promise<{ jobId: string }> {
+  return postJson<{ jobId: string }>('/proxy/start', { videoPath, maxWidth });
+}
+
+export async function pollProxyStatus(jobId: string): Promise<ProxyStatusResponse> {
+  const base = await getBaseUrl();
+  const resp = await fetch(`${base}/proxy/status/${jobId}`);
+  if (!resp.ok) throw new Error(`Failed polling proxy status (${resp.status})`);
+  return resp.json();
+}
+
+export async function generatePreviewProxyWithProgress(
+  videoPath: string,
+  onProgress?: (progress: number, message: string) => void,
+  isCancelled?: () => boolean
+): Promise<{ proxyPath: string; cached: boolean }> {
+  const { jobId } = await startProxyJob(videoPath);
+  while (true) {
+    if (isCancelled?.()) {
+      throw new Error('Cancelled');
+    }
+    const st = await pollProxyStatus(jobId);
+    if (isCancelled?.()) {
+      throw new Error('Cancelled');
+    }
+    onProgress?.(st.progress, st.message);
+    if (st.status === 'completed' && st.proxyPath) {
+      return { proxyPath: st.proxyPath, cached: Boolean(st.cached) };
+    }
+    if (st.status === 'failed') {
+      throw new Error(st.error || st.message || 'Proxy generation failed');
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+}
+
 export interface KmlParseResponse {
   originWgs84: Wgs84Origin;
   lots: Array<Omit<LotFeature, 'animation'>>;
@@ -210,6 +256,10 @@ export async function fetchTopoContours(params: {
 
 export interface MultiFrameCalibrateResponse {
   available: boolean;
+  applied?: boolean;
+  confidence?: number;
+  focalScale?: number;
+  inlierFrameCount?: number;
   reason?: string;
   status?: 'geo_aligned';
   originWgs84?: Wgs84Origin;
@@ -223,7 +273,7 @@ export interface MultiFrameCalibrateResponse {
   frames?: CameraFramePose[];
 }
 
-export async function autoCalibrateTrack(params: {
+export interface AutoCalibrateParams {
   videoPath: string;
   originWgs84?: Wgs84Origin | null;
   lotVerticesWgs84: Array<[number, number]>;
@@ -233,8 +283,55 @@ export async function autoCalibrateTrack(params: {
   satelliteProvider?: string;
   demProvider?: string;
   mapboxToken?: string;
-}): Promise<MultiFrameCalibrateResponse> {
+}
+
+export async function autoCalibrateTrack(params: AutoCalibrateParams): Promise<MultiFrameCalibrateResponse> {
   return postJson<MultiFrameCalibrateResponse>('/align/auto-calibrate', params);
+}
+
+export interface AutoCalibrateStatusResponse {
+  jobId: string;
+  status: 'running' | 'completed' | 'failed';
+  progress: number;
+  message: string;
+  error?: string | null;
+  result?: MultiFrameCalibrateResponse | null;
+}
+
+export async function startAutoCalibrateJob(params: AutoCalibrateParams): Promise<{ jobId: string }> {
+  return postJson<{ jobId: string }>('/align/auto-calibrate/start', params);
+}
+
+export async function pollAutoCalibrateStatus(jobId: string): Promise<AutoCalibrateStatusResponse> {
+  const base = await getBaseUrl();
+  const resp = await fetch(`${base}/align/auto-calibrate/status/${jobId}`);
+  if (!resp.ok) throw new Error(`Failed polling calibration status (${resp.status})`);
+  return resp.json();
+}
+
+export async function autoCalibrateTrackWithProgress(
+  params: AutoCalibrateParams,
+  onProgress?: (progress: number, message: string) => void,
+  isCancelled?: () => boolean
+): Promise<MultiFrameCalibrateResponse> {
+  const { jobId } = await startAutoCalibrateJob(params);
+  while (true) {
+    if (isCancelled?.()) {
+      throw new Error('Cancelled');
+    }
+    const st = await pollAutoCalibrateStatus(jobId);
+    if (isCancelled?.()) {
+      throw new Error('Cancelled');
+    }
+    onProgress?.(st.progress, st.message);
+    if (st.status === 'completed' && st.result) {
+      return st.result;
+    }
+    if (st.status === 'failed') {
+      throw new Error(st.error || st.message || 'Auto-calibration failed');
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
 }
 
 export async function startAlphaExport(params: {

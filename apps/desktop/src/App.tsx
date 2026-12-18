@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Compass,
   Download,
+  FilePlus2,
   Film,
   FolderOpen,
   HelpCircle,
@@ -19,10 +20,10 @@ import {
 import type { LotFeature, LotProject } from '@shared/schema/project.schema';
 import { useProjectStore } from './store/projectStore';
 import {
-  autoCalibrateTrack,
+  autoCalibrateTrackWithProgress,
   checkEngineHealth,
   fetchTelemetryPreview,
-  generatePreviewProxy,
+  generatePreviewProxyWithProgress,
   parseKmlFile,
   pollTrackStatus,
   probeVideoFile,
@@ -43,15 +44,20 @@ export const App: React.FC = () => {
     undoStack,
     redoStack,
     projectFilePath,
+    proxyLoading,
+    proxyProgress,
+    proxyMessage,
     trimStartFrame,
     trimEndFrame,
     inspectorTab,
     trackProgress,
     setProject,
+    resetProject,
     setProjectFilePath,
     setSourceVideo,
     setProxyVideoPath,
     setProxyLoading,
+    setProxyProgress,
     setKmlData,
     setCameraTrack,
     setInspectorTab,
@@ -60,6 +66,8 @@ export const App: React.FC = () => {
     undo,
     redo,
   } = useProjectStore();
+
+  const sessionIdRef = React.useRef(0);
 
   const [engineOnline, setEngineOnline] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -167,6 +175,12 @@ export const App: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        handleNewProjectRef.current();
+        return;
+      }
+
       // NLE Shortcuts:
       // - I / O: always trim the Work Range In / Out to the playhead
       // - [ / ]: After Effects-style trim of the selected Lot or Label's In / Out to the playhead
@@ -255,12 +269,35 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const formatCalibrationSummary = (cal: {
+    applied?: boolean;
+    confidence?: number;
+    visualMatchCount?: number;
+    sampledFrames?: number[];
+    posOffsetEnu?: [number, number, number];
+    yprOffsetDeg?: [number, number, number];
+    intrinsics?: { fx: number; width: number };
+  }) => {
+    const off = cal.posOffsetEnu;
+    const ypr = cal.yprOffsetDeg;
+    if (cal.applied && off && ypr) {
+      const mmEq = cal.intrinsics
+        ? ` · ${((cal.intrinsics.fx / Math.max(1, cal.intrinsics.width)) * 36.0).toFixed(1)}mm`
+        : '';
+      const confPct = cal.confidence != null ? ` · ${Math.round(cal.confidence * 100)}% conf` : '';
+      return `Auto-calibrated across ${cal.sampledFrames?.length ?? 6} angles (${cal.visualMatchCount ?? 0} landmarks${confPct} · alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°${mmEq}) at 75% smoothing.`;
+    }
+    return 'Auto-aligned with 3-axis gimbal DJI telemetry (EGM96 geoid-locked, 75% smoothing). Drag lot directly to fine-tune.';
+  };
+
   const tryInstantTelemetryPreview = async (
     videoPath: string,
     originWgs84?: { lat: number; lon: number; altMeters: number } | null
   ) => {
+    const sid = sessionIdRef.current;
     try {
       const prev = await fetchTelemetryPreview(videoPath, originWgs84);
+      if (sessionIdRef.current !== sid) return;
       if (prev.available && prev.intrinsics && prev.frames && prev.frames.length > 0) {
         setCameraTrack(
           {
@@ -275,26 +312,37 @@ export const App: React.FC = () => {
           prev.originWgs84
         );
 
-        // If KML lots are already loaded, automatically run 3-Frame DJI + Satellite calibration
-        // right away so importing Video + KML is truly 1-step & locked!
+        // If KML lots are already loaded, automatically run adaptive multi-angle DJI + Satellite
+        // calibration right away with live percentage progress!
         const st = useProjectStore.getState().project;
         const primaryLot = st.lots.find((l) => l.visible) ?? st.lots[0];
         if (primaryLot && st.sourceVideo) {
-          setStatusBanner(
-            'DJI 3D Telemetry locked — running automatic 3-frame satellite calibration...'
-          );
-          autoCalibrateTrack({
-            videoPath,
-            originWgs84: originWgs84 ?? prev.originWgs84 ?? st.originWgs84,
-            lotVerticesWgs84: primaryLot.verticesWgs84,
-            startFrame: 0,
-            endFrame: Math.max(0, st.sourceVideo.frameCount - 1),
-            numSampleFrames: 3,
-            satelliteProvider: st.mapSettings.satelliteProvider,
-            demProvider: st.mapSettings.demProvider,
-            mapboxToken: st.mapSettings.mapboxToken,
-          })
+          setTrackProgress({
+            active: true,
+            progress: 0.04,
+            message: 'DJI 3D Telemetry locked — starting multi-angle satellite auto-calibration...',
+          });
+          autoCalibrateTrackWithProgress(
+            {
+              videoPath,
+              originWgs84: originWgs84 ?? prev.originWgs84 ?? st.originWgs84,
+              lotVerticesWgs84: primaryLot.verticesWgs84,
+              startFrame: 0,
+              endFrame: Math.max(0, st.sourceVideo.frameCount - 1),
+              numSampleFrames: 16,
+              satelliteProvider: st.mapSettings.satelliteProvider,
+              demProvider: st.mapSettings.demProvider,
+              mapboxToken: st.mapSettings.mapboxToken,
+            },
+            (pct, msg) => {
+              if (sessionIdRef.current === sid) {
+                setTrackProgress({ active: true, progress: pct, message: msg });
+              }
+            },
+            () => sessionIdRef.current !== sid
+          )
             .then((cal) => {
+              if (sessionIdRef.current !== sid) return;
               if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
                 setCameraTrack(
                   {
@@ -309,16 +357,16 @@ export const App: React.FC = () => {
                   null,
                   cal.originWgs84
                 );
-                const off = cal.posOffsetEnu;
-                const ypr = cal.yprOffsetDeg;
-                setStatusBanner(
-                  (cal.visualMatchCount ?? 0) >= 4 && off && ypr
-                    ? `Auto-calibrated across ${cal.sampledFrames?.length ?? 3} frames (${cal.visualMatchCount} satellite matches, alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°) at 75% smoothing.`
-                    : 'Auto-aligned with 3-axis gimbal DJI telemetry (EGM96 geoid-locked, 75% smoothing). Drag lot directly to fine-tune.'
-                );
+                const summary = formatCalibrationSummary(cal);
+                setTrackProgress({ active: false, progress: 1, message: summary });
+                setStatusBanner(summary);
+              } else {
+                setTrackProgress({ active: false, progress: 0, message: '' });
               }
             })
             .catch(() => {
+              if (sessionIdRef.current !== sid) return;
+              setTrackProgress({ active: false, progress: 0, message: '' });
               setStatusBanner(
                 'DJI 3D Telemetry locked at 75% smoothing. Drag the lot directly to fine-tune.'
               );
@@ -338,10 +386,13 @@ export const App: React.FC = () => {
     if (!window.lotDesktop) return;
     const videoPath = await window.lotDesktop.openVideoDialog();
     if (!videoPath) return;
+    const sid = ++sessionIdRef.current;
     setStatusBanner('Probing video & building seek-friendly 60fps preview proxy...');
     setProxyLoading(true);
+    setProxyProgress(0.01, 'Probing video metadata...');
     try {
       const meta = await probeVideoFile(videoPath);
+      if (sessionIdRef.current !== sid) return;
       setSourceVideo(meta, null);
 
       // Kick off instant DJI telemetry preview if KML is already loaded
@@ -362,22 +413,35 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Generate GPU-accelerated zero-B-frame proxy for 10-bit HEVC clips (cached on disk!)
-      generatePreviewProxy(videoPath)
+      // Generate GPU-accelerated zero-B-frame proxy with live percentage progress (cached on disk!)
+      generatePreviewProxyWithProgress(
+        videoPath,
+        (pct, msg) => {
+          if (sessionIdRef.current === sid) {
+            setProxyProgress(pct, msg);
+          }
+        },
+        () => sessionIdRef.current !== sid
+      )
         .then((p) => {
+          if (sessionIdRef.current !== sid) return;
           setProxyVideoPath(p.proxyPath);
           setProxyLoading(false);
           setStatusBanner(
             meta.hasEmbeddedDjiTelemetry
-              ? 'Smooth preview ready (Embedded DJI telemetry detected — instant 3D lot preview enabled!)'
-              : 'Smooth preview ready.'
+              ? p.cached
+                ? 'Loaded cached 60fps preview (DJI telemetry detected — instant 3D lot preview enabled!)'
+                : 'Smooth 60fps preview ready (DJI telemetry detected — instant 3D lot preview enabled!)'
+              : 'Smooth 60fps preview ready.'
           );
         })
         .catch(() => {
+          if (sessionIdRef.current !== sid) return;
           setProxyLoading(false);
           setStatusBanner('Video loaded (proxy generation failed; check FFmpeg).');
         });
     } catch (err) {
+      if (sessionIdRef.current !== sid) return;
       setProxyLoading(false);
       setStatusBanner(`Failed to open video: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -430,27 +494,37 @@ export const App: React.FC = () => {
     const video = project.sourceVideo;
 
     // Fast 1-click path for DJI clips: snap to 3-axis gimbal telemetry (75% smoothing)
-    // AND run 3-frame 3D satellite auto-calibration (~5 seconds, zero drift, batch-ready!).
+    // AND run adaptive multi-angle 3D satellite auto-calibration (6 -> 12 -> 16 angles until high confidence!).
     if (video.hasEmbeddedDjiTelemetry || video.srtTelemetryPath) {
+      const sid = sessionIdRef.current;
       setTrackProgress({
         active: true,
-        progress: 0.35,
-        message: 'Snapping DJI 3-axis gimbal telemetry & running 3-frame satellite auto-calibration...',
+        progress: 0.04,
+        message: 'Starting adaptive multi-angle DJI + 3D satellite auto-calibration...',
       });
       try {
         const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
-        const cal = await autoCalibrateTrack({
-          videoPath: video.path,
-          originWgs84: project.originWgs84,
-          lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
-          startFrame: 0,
-          endFrame: Math.max(0, video.frameCount - 1),
-          numSampleFrames: 3,
-          satelliteProvider: project.mapSettings.satelliteProvider,
-          demProvider: project.mapSettings.demProvider,
-          mapboxToken: project.mapSettings.mapboxToken,
-        });
+        const cal = await autoCalibrateTrackWithProgress(
+          {
+            videoPath: video.path,
+            originWgs84: project.originWgs84,
+            lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
+            startFrame: 0,
+            endFrame: Math.max(0, video.frameCount - 1),
+            numSampleFrames: 16,
+            satelliteProvider: project.mapSettings.satelliteProvider,
+            demProvider: project.mapSettings.demProvider,
+            mapboxToken: project.mapSettings.mapboxToken,
+          },
+          (pct, msg) => {
+            if (sessionIdRef.current === sid) {
+              setTrackProgress({ active: true, progress: pct, message: msg });
+            }
+          },
+          () => sessionIdRef.current !== sid
+        );
 
+        if (sessionIdRef.current !== sid) return;
         if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
           useProjectStore.getState().pushUndoSnapshot();
           setCameraTrack(
@@ -466,17 +540,13 @@ export const App: React.FC = () => {
             null,
             cal.originWgs84
           );
-          const off = cal.posOffsetEnu;
-          const ypr = cal.yprOffsetDeg;
-          const summary =
-            (cal.visualMatchCount ?? 0) >= 4 && off && ypr
-              ? `Auto-calibrated across ${cal.sampledFrames?.length ?? 3} frames (${cal.visualMatchCount} satellite matches, alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°) at 75% smoothing.`
-              : 'Snapped to 3-axis gimbal DJI telemetry at 75% smoothing. Drag the lot directly to fine-tune.';
+          const summary = formatCalibrationSummary(cal);
           setTrackProgress({ active: false, progress: 1, message: summary });
           setStatusBanner(summary);
           return;
         }
       } catch (err) {
+        if (sessionIdRef.current !== sid) return;
         setTrackProgress({
           active: false,
           progress: 0,
@@ -567,20 +637,52 @@ export const App: React.FC = () => {
   const handleSaveProjectRef = React.useRef(handleSaveProject);
   handleSaveProjectRef.current = handleSaveProject;
 
+  const handleNewProject = () => {
+    const st = useProjectStore.getState();
+    const hasContent = Boolean(
+      st.project.sourceVideo || st.project.lots.length > 0 || st.project.labels.length > 0
+    );
+    if (
+      hasContent &&
+      !window.confirm('Start a new blank project? Any unsaved changes will be cleared.')
+    ) {
+      return;
+    }
+    sessionIdRef.current += 1;
+    resetProject();
+    setExportOpen(false);
+    setStatusBanner(null);
+  };
+  const handleNewProjectRef = React.useRef(handleNewProject);
+  handleNewProjectRef.current = handleNewProject;
+
   const handleOpenProject = async () => {
     if (!window.lotDesktop) return;
     const file = await window.lotDesktop.openProjectDialog();
     if (!file) return;
+    const sid = ++sessionIdRef.current;
     const loaded = (await window.lotDesktop.readJsonFile(file)) as LotProject;
     setProject(loaded, file);
     if (loaded.sourceVideo?.path) {
       setProxyLoading(true);
-      generatePreviewProxy(loaded.sourceVideo.path)
+      setProxyProgress(0.02, 'Loading 60fps preview proxy...');
+      generatePreviewProxyWithProgress(
+        loaded.sourceVideo.path,
+        (pct, msg) => {
+          if (sessionIdRef.current === sid) {
+            setProxyProgress(pct, msg);
+          }
+        },
+        () => sessionIdRef.current !== sid
+      )
         .then((p) => {
+          if (sessionIdRef.current !== sid) return;
           setProxyVideoPath(p.proxyPath);
           setProxyLoading(false);
         })
-        .catch(() => setProxyLoading(false));
+        .catch(() => {
+          if (sessionIdRef.current === sid) setProxyLoading(false);
+        });
     }
     if (loaded.kmlSourcePath && (!loaded.kmlPoints || loaded.kmlPoints.length === 0)) {
       parseKmlFile(
@@ -589,7 +691,7 @@ export const App: React.FC = () => {
         loaded.mapSettings?.mapboxToken
       )
         .then((parsed) => {
-          if (parsed.points?.length) {
+          if (sessionIdRef.current === sid && parsed.points?.length) {
             useProjectStore.getState().setKmlPoints(parsed.points);
           }
         })
@@ -622,12 +724,24 @@ export const App: React.FC = () => {
         {/* Core 4-Step Pipeline Buttons */}
         <div className="flex items-center gap-2 text-xs">
           <button
-            disabled={!engineOnline}
+            disabled={!engineOnline || proxyLoading}
             onClick={handleOpenVideo}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface border border-border hover:bg-slate-700 disabled:opacity-40 font-medium"
+            className={`relative overflow-hidden flex items-center gap-1.5 px-3 py-1.5 rounded border font-medium transition ${
+              proxyLoading
+                ? 'bg-sky-950/70 border-sky-500/60 text-sky-100'
+                : 'bg-surface border-border hover:bg-slate-700 disabled:opacity-40'
+            }`}
           >
-            <Film className="w-3.5 h-3.5 text-sky-400" />
-            1. Load Video
+            {proxyLoading && (
+              <span
+                style={{ width: `${Math.round(proxyProgress * 100)}%` }}
+                className="absolute inset-y-0 left-0 bg-sky-500/35 transition-all duration-200 pointer-events-none"
+              />
+            )}
+            <Film className="w-3.5 h-3.5 text-sky-400 relative z-10" />
+            <span className="relative z-10">
+              {proxyLoading ? `Proxy ${Math.round(proxyProgress * 100)}%` : '1. Load Video'}
+            </span>
           </button>
 
           <button
@@ -679,6 +793,13 @@ export const App: React.FC = () => {
             <Redo2 className="w-4 h-4" />
           </button>
           <button
+            onClick={handleNewProject}
+            className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
+            title="New Project (Ctrl+N)"
+          >
+            <FilePlus2 className="w-4 h-4" />
+          </button>
+          <button
             onClick={handleOpenProject}
             className="p-1.5 rounded bg-surface border border-border hover:bg-slate-700 text-slate-300"
             title="Open .lotproj"
@@ -720,19 +841,25 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Live Tracking Progress Bar / Status Notification */}
-      {(trackProgress.active || trackProgress.error || statusBanner) && (
+      {/* Live Tracking / Proxy Progress Bar / Status Notification */}
+      {(trackProgress.active || proxyLoading || trackProgress.error || statusBanner) && (
         <div className="px-3 py-1 bg-[#181d26] border-b border-border text-[11px] flex items-center justify-between gap-4">
           <span className={trackProgress.error ? 'text-red-300' : 'text-slate-300 truncate'}>
             {trackProgress.active
               ? trackProgress.message
-              : trackProgress.error || statusBanner}
+              : proxyLoading
+                ? proxyMessage || `Building 60fps preview proxy... ${Math.round(proxyProgress * 100)}%`
+                : trackProgress.error || statusBanner}
           </span>
-          {trackProgress.active && (
+          {(trackProgress.active || proxyLoading) && (
             <div className="w-48 h-1.5 rounded-full bg-slate-800 overflow-hidden shrink-0">
               <div
-                style={{ width: `${Math.round(trackProgress.progress * 100)}%` }}
-                className="h-full bg-indigo-500 transition-all duration-200"
+                style={{
+                  width: `${Math.round((trackProgress.active ? trackProgress.progress : proxyProgress) * 100)}%`,
+                }}
+                className={`h-full transition-all duration-200 ${
+                  trackProgress.active ? 'bg-indigo-500' : 'bg-sky-500'
+                }`}
               />
             </div>
           )}

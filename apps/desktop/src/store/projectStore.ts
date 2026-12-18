@@ -85,6 +85,8 @@ export interface AppState {
   projectFilePath: string | null;
   proxyVideoPath: string | null;
   proxyLoading: boolean;
+  proxyProgress: number;
+  proxyMessage: string;
   activeTrackJobId: string | null;
   currentFrame: number;
   /** Monotonic counter bumped only on explicit user scrub/step (not playback ticks) */
@@ -109,11 +111,13 @@ export interface AppState {
 
   // Actions
   setProject: (proj: LotProject, filePath?: string | null) => void;
+  resetProject: () => void;
   setProjectFilePath: (filePath: string | null) => void;
   setTimelineFocus: (focus: 'work_range' | 'lot' | 'label') => void;
   setSourceVideo: (meta: SourceVideoMeta, proxyPath?: string | null) => void;
   setProxyVideoPath: (proxyPath: string | null) => void;
   setProxyLoading: (loading: boolean) => void;
+  setProxyProgress: (progress: number, message?: string) => void;
   setKmlData: (
     kmlPath: string,
     origin: Wgs84Origin,
@@ -182,6 +186,8 @@ export const useProjectStore = create<AppState>((set) => ({
   projectFilePath: null,
   proxyVideoPath: null,
   proxyLoading: false,
+  proxyProgress: 0,
+  proxyMessage: '',
   activeTrackJobId: null,
   currentFrame: 0,
   seekNonce: 0,
@@ -222,6 +228,33 @@ export const useProjectStore = create<AppState>((set) => ({
         timelineFocus: 'work_range',
       };
     }),
+  resetProject: () =>
+    set((s) => ({
+      project: {
+        ...createEmptyProject(),
+        mapSettings: { ...s.project.mapSettings },
+      },
+      undoStack: [],
+      redoStack: [],
+      projectFilePath: null,
+      proxyVideoPath: null,
+      proxyLoading: false,
+      proxyProgress: 0,
+      proxyMessage: '',
+      activeTrackJobId: null,
+      currentFrame: 0,
+      seekNonce: s.seekNonce + 1,
+      isPlaying: false,
+      trimStartFrame: 0,
+      trimEndFrame: 300,
+      selectedLotId: null,
+      selectedLabelId: null,
+      timelineFocus: 'work_range',
+      pendingLandmark: null,
+      inspectorTab: 'align',
+      trackProgress: { active: false, progress: 0, message: '' },
+      terrainGrid: null,
+    })),
   setProjectFilePath: (filePath) => set({ projectFilePath: filePath }),
   setTimelineFocus: (focus) => set({ timelineFocus: focus }),
 
@@ -251,7 +284,17 @@ export const useProjectStore = create<AppState>((set) => ({
     }),
 
   setProxyVideoPath: (proxyPath) => set({ proxyVideoPath: proxyPath }),
-  setProxyLoading: (loading) => set({ proxyLoading: loading }),
+  setProxyLoading: (loading) =>
+    set((s) => ({
+      proxyLoading: loading,
+      proxyProgress: loading ? s.proxyProgress : 0,
+      proxyMessage: loading ? s.proxyMessage : '',
+    })),
+  setProxyProgress: (progress, message) =>
+    set((s) => ({
+      proxyProgress: Math.max(0, Math.min(1, progress)),
+      proxyMessage: message ?? s.proxyMessage,
+    })),
 
   setKmlData: (kmlPath, origin, lots, points = []) =>
     set((s) => ({

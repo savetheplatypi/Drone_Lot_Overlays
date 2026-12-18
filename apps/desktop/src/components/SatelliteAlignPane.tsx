@@ -14,7 +14,7 @@ import {
 import type { MapProviderSettings } from '@shared/schema/project.schema';
 import { useProjectStore } from '../store/projectStore';
 import {
-  autoCalibrateTrack,
+  autoCalibrateTrackWithProgress,
   autoMatchLandmarks,
   fetchTelemetryPreview,
   pollTrackStatus,
@@ -106,8 +106,20 @@ export const SatelliteAlignPane: React.FC = () => {
   const [solving, setSolving] = useState(false);
   const [autoMatching, setAutoMatching] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
+  const [calProgress, setCalProgress] = useState(0);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [solveError, setSolveError] = useState<string | null>(null);
+
+  // Clear local inspector banners when New Project resets the workspace
+  useEffect(() => {
+    if (!project.sourceVideo && project.lots.length === 0) {
+      setStatusMsg(null);
+      setSolveError(null);
+      setPickMode(false);
+      setCalibrating(false);
+      setCalProgress(0);
+    }
+  }, [project.sourceVideo, project.lots.length]);
 
   const track = project.cameraTrack;
   const nudge = track?.manualNudge ?? { offsetEnu: [0, 0, 0], rotationDeg: [0, 0, 0], scale: 1 };
@@ -300,21 +312,34 @@ export const SatelliteAlignPane: React.FC = () => {
   const handleMultiFrameCalibrate = async () => {
     if (!project.sourceVideo) return;
     setCalibrating(true);
+    setCalProgress(0.03);
     setSolveError(null);
-    setStatusMsg('Sampling 3 frames across Work Range & calibrating GPS/barometer/compass...');
+    setStatusMsg('Starting adaptive multi-angle DJI + 3D satellite calibration...');
+    setTrackProgress({
+      active: true,
+      progress: 0.03,
+      message: 'Starting adaptive multi-angle DJI + 3D satellite calibration...',
+    });
     try {
       const primaryLot = project.lots.find((l) => l.visible) ?? project.lots[0];
-      const cal = await autoCalibrateTrack({
-        videoPath: project.sourceVideo.path,
-        originWgs84: project.originWgs84,
-        lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
-        startFrame: trimStartFrame,
-        endFrame: trimEndFrame,
-        numSampleFrames: 3,
-        satelliteProvider: project.mapSettings.satelliteProvider,
-        demProvider: project.mapSettings.demProvider,
-        mapboxToken: project.mapSettings.mapboxToken,
-      });
+      const cal = await autoCalibrateTrackWithProgress(
+        {
+          videoPath: project.sourceVideo.path,
+          originWgs84: project.originWgs84,
+          lotVerticesWgs84: primaryLot?.verticesWgs84 ?? [],
+          startFrame: trimStartFrame,
+          endFrame: trimEndFrame,
+          numSampleFrames: 16,
+          satelliteProvider: project.mapSettings.satelliteProvider,
+          demProvider: project.mapSettings.demProvider,
+          mapboxToken: project.mapSettings.mapboxToken,
+        },
+        (pct, msg) => {
+          setCalProgress(pct);
+          setStatusMsg(msg);
+          setTrackProgress({ active: true, progress: pct, message: msg });
+        }
+      );
       if (cal.available && cal.intrinsics && cal.frames && cal.frames.length > 0) {
         pushUndoSnapshot();
         setCameraTrack(
@@ -332,20 +357,27 @@ export const SatelliteAlignPane: React.FC = () => {
         );
         const off = cal.posOffsetEnu;
         const ypr = cal.yprOffsetDeg;
-        setStatusMsg(
-          (cal.visualMatchCount ?? 0) >= 4 && off && ypr
-            ? `Calibrated across ${cal.sampledFrames?.length ?? 3} frames (${cal.visualMatchCount} satellite matches · alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°).`
-            : 'Snapped to 3-axis gimbal DJI telemetry (not enough seasonal satellite matches to refine further — drag lot directly to nudge).'
-        );
+        const mmEq = ((cal.intrinsics.fx / Math.max(1, cal.intrinsics.width)) * 36.0).toFixed(1);
+        const confPct = cal.confidence != null ? `${Math.round(cal.confidence * 100)}% conf · ` : '';
+        const summary =
+          cal.applied && off && ypr
+            ? `Calibrated across ${cal.sampledFrames?.length ?? 6} angles (${cal.visualMatchCount ?? 0} landmarks · ${confPct}alt ${off[2] >= 0 ? '+' : ''}${off[2]}m, yaw ${ypr[0] >= 0 ? '+' : ''}${ypr[0]}°, ${mmEq}mm).`
+            : 'Snapped to 3-axis gimbal DJI telemetry (low seasonal terrain contrast — drag lot directly to nudge).';
+        setStatusMsg(summary);
+        setTrackProgress({ active: false, progress: 1, message: summary });
       } else {
         setSolveError(cal.reason || 'No DJI telemetry available in this clip.');
         setStatusMsg(null);
+        setTrackProgress({ active: false, progress: 0, message: '' });
       }
     } catch (err) {
-      setSolveError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setSolveError(msg);
       setStatusMsg(null);
+      setTrackProgress({ active: false, progress: 0, message: 'Calibration failed', error: msg });
     } finally {
       setCalibrating(false);
+      setCalProgress(0);
     }
   };
 
@@ -550,10 +582,12 @@ export const SatelliteAlignPane: React.FC = () => {
               disabled={calibrating}
               onClick={handleMultiFrameCalibrate}
               className="w-full flex items-center justify-center gap-1.5 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 font-semibold text-white transition"
-              title="Samples 3 frames across the Work Range and auto-calibrates DJI GPS, barometer altitude, and compass yaw"
+              title="Adaptively scans diverse drone angles (6 -> 16 frames) and solves 3D position, altitude, gimbal, and focal length against satellite terrain"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              {calibrating ? 'Calibrating 3 Frames...' : 'Auto-Calibrate (3-Frame DJI + Sat)'}
+              {calibrating
+                ? `Calibrating ${Math.round(calProgress * 100)}%...`
+                : 'Auto-Calibrate (Multi-Angle DJI + Sat)'}
             </button>
           )}
 

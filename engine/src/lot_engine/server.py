@@ -62,7 +62,30 @@ class TrackJobState:
     result: Optional[TrackResult] = None
 
 
+@dataclass
+class ProxyJobState:
+    job_id: str
+    status: str = "running"  # running | completed | failed
+    progress: float = 0.0
+    message: str = "Preparing proxy..."
+    proxy_path: Optional[str] = None
+    cached: bool = False
+    error: Optional[str] = None
+
+
+@dataclass
+class CalibrateJobState:
+    job_id: str
+    status: str = "running"  # running | completed | failed
+    progress: float = 0.0
+    message: str = "Starting multi-angle auto-calibration..."
+    error: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+
+
 _TRACK_JOBS: Dict[str, TrackJobState] = {}
+_PROXY_JOBS: Dict[str, ProxyJobState] = {}
+_CALIBRATE_JOBS: Dict[str, CalibrateJobState] = {}
 _EXPORTERS: Dict[str, AlphaVideoPipeExporter] = {}
 
 
@@ -178,7 +201,7 @@ class MultiFrameCalibrateRequest(BaseModel):
     lotVerticesWgs84: List[List[float]] = []
     startFrame: int = 0
     endFrame: Optional[int] = None
-    numSampleFrames: int = 3
+    numSampleFrames: int = 16
     satelliteProvider: str = "esri"
     demProvider: str = "usgs_3dep_and_terrarium"
     mapboxToken: Optional[str] = None
@@ -460,66 +483,169 @@ def api_align_solve(req: AlignSolveRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/proxy/generate")
-def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
-    """Generate a seek-friendly, zero-B-frame 8-bit H.264 proxy for silky 60fps scrubbing."""
+def _run_proxy_encode(
+    video_path: str,
+    max_width: int,
+    progress_cb: Optional[Any] = None,
+) -> Tuple[str, bool]:
+    """Encode (or return cached) zero-B-frame 8-bit H.264 preview proxy with live progress."""
     import hashlib
     from pathlib import Path
 
-    if not os.path.isfile(req.videoPath):
-        raise HTTPException(status_code=400, detail=f"Video not found: {req.videoPath}")
-
-    stat = os.stat(req.videoPath)
+    stat = os.stat(video_path)
     # v2 cache key invalidates older B-frame proxies that caused Chromium decode artifacts
-    sig = hashlib.sha1(f"v2_nob|{req.videoPath}|{stat.st_size}|{stat.st_mtime}|{req.maxWidth}".encode()).hexdigest()[:16]
+    sig = hashlib.sha1(f"v2_nob|{video_path}|{stat.st_size}|{stat.st_mtime}|{max_width}".encode()).hexdigest()[:16]
     cache_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache")) / "DroneLotOverlays" / "proxy_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = cache_dir / f"proxy_{sig}.mp4"
     if out_mp4.exists() and out_mp4.stat().st_size > 10_000:
-        return {"proxyPath": str(out_mp4), "cached": True}
+        if progress_cb:
+            progress_cb(1.0, "Loaded cached 60fps preview proxy.")
+        return str(out_mp4), True
 
+    meta = probe_video(video_path)
+    dur_us = max(100_000.0, meta.duration_sec * 1_000_000.0)
     ffmpeg = find_ffmpeg_binary()
     # Try CUDA hardware decode + NVENC p1 first (~2-3x faster on NVIDIA GPUs for 10-bit 4K HEVC),
     # then standard NVENC, then commercial-safe OpenH264 CPU fallback.
     attempts = [
         (
+            "GPU NVENC",
             ["-hwaccel", "cuda"],
             ["-c:v", "h264_nvenc", "-preset", "p1", "-profile:v", "main", "-bf", "0", "-cq", "24", "-g", "15"],
         ),
         (
+            "GPU NVENC",
             [],
             ["-c:v", "h264_nvenc", "-preset", "p1", "-profile:v", "main", "-bf", "0", "-cq", "24", "-g", "15"],
         ),
         (
+            "CPU OpenH264",
             [],
             ["-c:v", "libopenh264", "-b:v", "8M", "-g", "15"],
         ),
     ]
-    for hw_args, enc_args in attempts:
+    tmp_mp4 = cache_dir / f"proxy_{sig}.tmp.mp4"
+    for label, hw_args, enc_args in attempts:
+        if tmp_mp4.exists():
+            try:
+                tmp_mp4.unlink()
+            except OSError:
+                pass
+        if progress_cb:
+            progress_cb(0.02, f"Building 60fps preview proxy ({label})...")
         cmd = [
             ffmpeg,
             "-hide_banner",
             "-loglevel",
             "error",
+            "-nostats",
+            "-progress",
+            "pipe:1",
             "-y",
             *hw_args,
             "-i",
-            req.videoPath,
+            video_path,
             "-map",
             "0:v:0",
             "-vf",
-            f"scale={req.maxWidth}:-2,format=yuv420p",
+            f"scale={max_width}:-2,format=yuv420p",
             *enc_args,
             "-an",
             "-movflags",
             "+faststart",
-            str(out_mp4),
+            str(tmp_mp4),
         ]
-        proc = subprocess.run(cmd, capture_output=True)
-        if proc.returncode == 0 and out_mp4.exists():
-            return {"proxyPath": str(out_mp4), "cached": False}
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                val_s = line.split("=", 1)[1].strip()
+                if val_s.lstrip("-").isdigit():
+                    us = float(val_s)
+                    if us >= 0:
+                        pct = min(0.98, max(0.02, us / dur_us))
+                        if progress_cb:
+                            progress_cb(pct, f"Building 60fps preview proxy ({label})... {int(round(pct * 100))}%")
+        proc.wait()
+        if proc.returncode == 0 and tmp_mp4.exists() and tmp_mp4.stat().st_size > 10_000:
+            tmp_mp4.replace(out_mp4)
+            if progress_cb:
+                progress_cb(1.0, "60fps preview proxy ready!")
+            return str(out_mp4), False
 
-    raise HTTPException(status_code=500, detail="Failed to generate preview proxy video.")
+    if tmp_mp4.exists():
+        try:
+            tmp_mp4.unlink()
+        except OSError:
+            pass
+    raise RuntimeError("Failed to generate preview proxy video.")
+
+
+@app.post("/proxy/generate")
+def api_generate_proxy(req: ProxyGenerateRequest) -> Dict[str, Any]:
+    """Synchronous proxy generation endpoint (kept for backwards compatibility)."""
+    if not os.path.isfile(req.videoPath):
+        raise HTTPException(status_code=400, detail=f"Video not found: {req.videoPath}")
+    try:
+        proxy_path, cached = _run_proxy_encode(req.videoPath, req.maxWidth)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    return {"proxyPath": proxy_path, "cached": cached}
+
+
+@app.post("/proxy/start")
+def api_proxy_start(req: ProxyGenerateRequest) -> Dict[str, Any]:
+    """Start async proxy generation job with live FFmpeg progress reporting."""
+    if not os.path.isfile(req.videoPath):
+        raise HTTPException(status_code=400, detail=f"Video not found: {req.videoPath}")
+
+    job_id = f"prx_{uuid.uuid4().hex[:10]}"
+    state = ProxyJobState(job_id=job_id, progress=0.01, message="Preparing 60fps preview proxy...")
+    _PROXY_JOBS[job_id] = state
+
+    def _run() -> None:
+        try:
+            def _cb(pct: float, msg: str) -> None:
+                state.progress = pct
+                state.message = msg
+
+            proxy_path, cached = _run_proxy_encode(req.videoPath, req.maxWidth, progress_cb=_cb)
+            state.proxy_path = proxy_path
+            state.cached = cached
+            state.progress = 1.0
+            state.status = "completed"
+        except Exception as exc:
+            state.status = "failed"
+            state.error = str(exc)
+            state.message = f"Proxy failed: {exc}"
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"jobId": job_id}
+
+
+@app.get("/proxy/status/{job_id}")
+def api_proxy_status(job_id: str) -> Dict[str, Any]:
+    state = _PROXY_JOBS.get(job_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="Proxy job not found")
+    return {
+        "jobId": state.job_id,
+        "status": state.status,
+        "progress": state.progress,
+        "message": state.message,
+        "proxyPath": state.proxy_path,
+        "cached": state.cached,
+        "error": state.error,
+    }
 
 
 @app.get("/media/stream")
@@ -747,9 +873,10 @@ def api_topo_contours(req: TopoContoursRequest) -> Dict[str, Any]:
     return {"contours": contours, "terrainGrid": terrain_grid}
 
 
-@app.post("/align/auto-calibrate")
-def api_align_auto_calibrate(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
-    """Fast 1-click multi-frame DJI telemetry + 3D satellite auto-calibration (~5s)."""
+def _run_auto_calibrate_payload(
+    req: MultiFrameCalibrateRequest,
+    progress_cb: Optional[Any] = None,
+) -> Dict[str, Any]:
     meta = probe_video(req.videoPath)
     telem = load_video_telemetry(req.videoPath)
     valid_yaw = [s for s in telem if s.yaw_deg is not None]
@@ -794,9 +921,14 @@ def api_align_auto_calibrate(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
         sat_provider=req.satelliteProvider,
         mapbox_token=req.mapboxToken,
         num_sample_frames=req.numSampleFrames,
+        progress_cb=progress_cb,
     )
     return {
         "available": True,
+        "applied": cal.applied,
+        "confidence": cal.confidence,
+        "focalScale": cal.focal_scale,
+        "inlierFrameCount": cal.inlier_frame_count,
         "status": "geo_aligned",
         "originWgs84": {
             "lat": origin.lat_deg,
@@ -804,12 +936,12 @@ def api_align_auto_calibrate(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
             "altMeters": origin.alt_m,
         },
         "intrinsics": {
-            "width": intr.width,
-            "height": intr.height,
-            "fx": intr.fx,
-            "fy": intr.fy,
-            "cx": intr.cx,
-            "cy": intr.cy,
+            "width": cal.intrinsics.width,
+            "height": cal.intrinsics.height,
+            "fx": cal.intrinsics.fx,
+            "fy": cal.intrinsics.fy,
+            "cx": cal.intrinsics.cx,
+            "cy": cal.intrinsics.cy,
             "k1": 0.0,
             "k2": 0.0,
         },
@@ -832,6 +964,53 @@ def api_align_auto_calibrate(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
             for idx, m in enumerate(cal.landmarks)
         ],
         "frames": _serialize_frames(cal.poses),
+    }
+
+
+@app.post("/align/auto-calibrate")
+def api_align_auto_calibrate(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
+    """Synchronous adaptive multi-angle DJI telemetry + 3D satellite auto-calibration."""
+    return _run_auto_calibrate_payload(req)
+
+
+@app.post("/align/auto-calibrate/start")
+def api_align_auto_calibrate_start(req: MultiFrameCalibrateRequest) -> Dict[str, Any]:
+    """Start async adaptive multi-angle auto-calibration job with live progress reporting."""
+    job_id = f"cal_{uuid.uuid4().hex[:10]}"
+    state = CalibrateJobState(job_id=job_id, progress=0.02, message="Starting multi-angle calibration...")
+    _CALIBRATE_JOBS[job_id] = state
+
+    def _run() -> None:
+        try:
+            def _cb(pct: float, msg: str) -> None:
+                state.progress = pct
+                state.message = msg
+
+            payload = _run_auto_calibrate_payload(req, progress_cb=_cb)
+            state.result = payload
+            state.progress = 1.0
+            state.status = "completed"
+        except Exception as exc:
+            state.status = "failed"
+            state.error = str(exc)
+            state.message = f"Auto-calibration failed: {exc}"
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"jobId": job_id}
+
+
+@app.get("/align/auto-calibrate/status/{job_id}")
+def api_align_auto_calibrate_status(job_id: str) -> Dict[str, Any]:
+    state = _CALIBRATE_JOBS.get(job_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="Calibration job not found")
+    return {
+        "jobId": state.job_id,
+        "status": state.status,
+        "progress": state.progress,
+        "message": state.message,
+        "error": state.error,
+        "result": state.result if state.status == "completed" else None,
     }
 
 
